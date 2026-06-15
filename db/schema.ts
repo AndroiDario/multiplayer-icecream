@@ -12,6 +12,8 @@ export const rooms = sqliteTable(
     status: text("status", { enum: ["lobby", "active", "complete"] })
       .notNull()
       .default("lobby"),
+    mode: text("mode"),
+    turnDurationSeconds: integer("turn_duration_seconds"),
     currentQuarter: integer("current_quarter").notNull().default(0),
     createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
     updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
@@ -30,6 +32,8 @@ export const players = sqliteTable(
       .references(() => rooms.id),
     nickname: text("nickname").notNull(),
     token: text("token").notNull().unique(),
+    color: text("color"),
+    emoji: text("emoji"),
     cumulativeRevenue: real("cumulative_revenue").notNull().default(0),
     cumulativeProfit: real("cumulative_profit").notNull().default(0),
     cumulativeSatisfaction: real("cumulative_satisfaction").notNull().default(0),
@@ -101,6 +105,8 @@ export const quarterDecisions = sqliteTable(
     metaBudget: integer("meta_budget").notNull(),
     influencerBudget: integer("influencer_budget").notNull(),
     researchSpend: integer("research_spend").notNull(),
+    rationale: text("rationale"),
+    predictedProfit: integer("predicted_profit"),
     autoSubmitted: integer("auto_submitted", { mode: "boolean" })
       .notNull()
       .default(false),

@@ -98,6 +98,20 @@ const GAME_SCHEMA_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS room_creation_limits_updated_idx ON room_creation_limits (updated_at)",
 ];
 
+// Migrazioni additive su tabelle che in produzione esistono già: i `CREATE TABLE
+// IF NOT EXISTS` qui sopra non aggiungono colonne nuove. SQLite non supporta
+// `ADD COLUMN IF NOT EXISTS`, quindi questi statement vanno eseguiti uno per uno
+// fuori dal batch, ingoiando l'errore "duplicate column name" quando la colonna
+// c'è già. Le colonne devono essere nullable o avere un default.
+const GAME_SCHEMA_ALTERS = [
+  "ALTER TABLE players ADD COLUMN color text",
+  "ALTER TABLE players ADD COLUMN emoji text",
+  "ALTER TABLE quarter_decisions ADD COLUMN rationale text",
+  "ALTER TABLE quarter_decisions ADD COLUMN predicted_profit integer",
+  "ALTER TABLE rooms ADD COLUMN mode text",
+  "ALTER TABLE rooms ADD COLUMN turn_duration_seconds integer",
+];
+
 let schemaReady: Promise<void> | undefined;
 
 export function getD1() {
@@ -115,6 +129,7 @@ export async function ensureGameSchema() {
 
   schemaReady ??= d1
     .batch(GAME_SCHEMA_STATEMENTS.map((statement) => d1.prepare(statement)))
+    .then(() => runAdditiveMigrations(d1))
     .then(() => undefined)
     .catch((error) => {
       schemaReady = undefined;
@@ -122,6 +137,20 @@ export async function ensureGameSchema() {
     });
 
   await schemaReady;
+}
+
+async function runAdditiveMigrations(d1: ReturnType<typeof getD1>) {
+  for (const statement of GAME_SCHEMA_ALTERS) {
+    try {
+      await d1.prepare(statement).run();
+    } catch (error) {
+      // La colonna esiste già: è il caso atteso a regime, lo ignoriamo.
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/duplicate column name/i.test(message)) {
+        throw error;
+      }
+    }
+  }
 }
 
 export function getDb() {

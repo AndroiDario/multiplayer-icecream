@@ -10,6 +10,7 @@ import {
   rooms,
 } from "@/db/schema";
 import {
+  bestAlternative,
   buildMarketSnapshot,
   defaultDecision,
   districts,
@@ -17,6 +18,9 @@ import {
   firstQuarterOfYear,
   makeRoomCode,
   MAX_PLAYERS,
+  normalizeMode,
+  normalizeTeamColor,
+  normalizeTeamEmoji,
   priceTiers,
   products,
   publicResearchData,
@@ -24,6 +28,7 @@ import {
   researchCost,
   researchOptions,
   TOTAL_QUARTERS,
+  turnDurationForMode,
   validateDecision,
   type DistrictKey,
   type MarketSnapshot,
@@ -38,10 +43,15 @@ type ActionPayload = {
   hostToken?: string;
   playerToken?: string;
   instructorName?: string;
+  mode?: string;
   nickname?: string;
+  color?: string;
+  emoji?: string;
   researchType?: string;
   autoSubmit?: boolean;
   decision?: Partial<QuarterDecisionInput>;
+  rationale?: string;
+  predictedProfit?: number;
 };
 
 type RoomRow = typeof rooms.$inferSelect;
@@ -149,11 +159,18 @@ export async function POST(request: Request) {
       }
 
       await cleanupExpiredRooms();
-      return json(await createRoom(payload.instructorName));
+      return json(await createRoom(payload.instructorName, payload.mode));
     }
 
     if (payload.action === "joinRoom") {
-      return json(await joinRoom(payload.roomCode, payload.nickname));
+      return json(
+        await joinRoom(
+          payload.roomCode,
+          payload.nickname,
+          payload.color,
+          payload.emoji
+        )
+      );
     }
 
     if (payload.action === "purchaseResearch") {
@@ -172,13 +189,19 @@ export async function POST(request: Request) {
           payload.roomCode,
           payload.playerToken,
           payload.decision ?? {},
-          Boolean(payload.autoSubmit)
+          Boolean(payload.autoSubmit),
+          payload.rationale,
+          payload.predictedProfit
         )
       );
     }
 
     if (payload.action === "advanceQuarter") {
       return json(await advanceQuarter(payload.roomCode, payload.hostToken));
+    }
+
+    if (payload.action === "getDebrief") {
+      return json(await getDebrief(payload.roomCode, payload.hostToken));
     }
 
     return json({ error: "Azione non riconosciuta." }, 400);
@@ -344,8 +367,9 @@ async function cleanupExpiredRooms() {
   await db.delete(rooms).where(inArray(rooms.id, roomIds));
 }
 
-async function createRoom(instructorName?: string) {
+async function createRoom(instructorName?: string, mode?: string) {
   const db = getDb();
+  const roomMode = normalizeMode(mode);
   let roomSeed = seed();
   let code = makeRoomCode(roomSeed);
 
@@ -370,6 +394,8 @@ async function createRoom(instructorName?: string) {
     hostName: cleanName(instructorName),
     hostToken,
     seed: roomSeed,
+    mode: roomMode,
+    turnDurationSeconds: turnDurationForMode(roomMode),
   });
 
   return {
@@ -379,7 +405,12 @@ async function createRoom(instructorName?: string) {
   };
 }
 
-async function joinRoom(roomCode?: string, nickname?: string) {
+async function joinRoom(
+  roomCode?: string,
+  nickname?: string,
+  color?: string,
+  emoji?: string
+) {
   const db = getDb();
   const room = await requireRoom(roomCode);
   const count = await db
@@ -402,6 +433,8 @@ async function joinRoom(roomCode?: string, nickname?: string) {
     roomId: room.id,
     nickname: cleanName(nickname, "Player"),
     token: playerToken,
+    color: normalizeTeamColor(color),
+    emoji: normalizeTeamEmoji(emoji),
   });
 
   return {
@@ -462,7 +495,9 @@ async function submitDecision(
   roomCode?: string,
   playerToken?: string,
   payload?: Partial<QuarterDecisionInput>,
-  autoSubmit = false
+  autoSubmit = false,
+  rationale?: string,
+  predictedProfit?: number
 ) {
   const room = await requireRoom(roomCode);
   const player = await requirePlayer(room.id, playerToken);
@@ -495,10 +530,26 @@ async function submitDecision(
     quarter,
     validated.decision,
     researchSpend,
-    autoSubmit
+    autoSubmit,
+    cleanRationale(rationale),
+    cleanPredictedProfit(predictedProfit)
   );
 
   return { state: await getRoomState(room.code, playerToken) };
+}
+
+// Strategia dichiarata dalla squadra prima dell'invio (predict-observe-explain):
+// stringa breve, niente a capo eccessivi, tetto di lunghezza prudente.
+function cleanRationale(value?: string): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.replace(/\s+/g, " ").trim().slice(0, 240);
+  return trimmed.length ? trimmed : null;
+}
+
+function cleanPredictedProfit(value?: number): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  // Limita a un intervallo plausibile per evitare valori assurdi salvati.
+  return Math.round(Math.max(-1_000_000, Math.min(1_000_000, value)));
 }
 
 async function advanceQuarter(roomCode?: string, hostToken?: string) {
@@ -709,22 +760,37 @@ async function getRoomState(
     ? await lockedDistrictForPlayer(room.id, player.id, quarter)
     : null;
   const purchasedTypes = playerResearch.map((purchase) => purchase.type);
+  const roomMode = normalizeMode(room.mode);
+  const turnDurationSeconds = room.turnDurationSeconds ?? TURN_DURATION_SECONDS;
   const turnStartedAt = room.status === "active" ? room.updatedAt : null;
   const turnEndsAt = turnStartedAt
-    ? new Date(new Date(turnStartedAt).getTime() + TURN_DURATION_SECONDS * 1000).toISOString()
+    ? new Date(new Date(turnStartedAt).getTime() + turnDurationSeconds * 1000).toISOString()
     : null;
+
+  const currentPlayerLatestBreakdown =
+    currentPlayerLatestResult && player && latestResultQuarter
+      ? await buildLatestBreakdown(
+          room,
+          player,
+          currentPlayerLatestResult,
+          latestDecisionByPlayer.get(player.id) ?? null,
+          latestDecisions,
+          latestResultQuarter
+        )
+      : null;
 
   return {
     room: {
       code: room.code,
       hostName: room.hostName,
       status: room.status,
+      mode: roomMode,
       currentQuarter: room.currentQuarter,
       totalQuarters: TOTAL_QUARTERS,
       startingCash: STARTING_CASH,
       turnStartedAt,
       turnEndsAt,
-      turnDurationSeconds: TURN_DURATION_SECONDS,
+      turnDurationSeconds,
       serverNow: now(),
     },
     isHost,
@@ -732,12 +798,16 @@ async function getRoomState(
       ? {
           id: player.id,
           nickname: player.nickname,
+          color: normalizeTeamColor(player.color),
+          emoji: normalizeTeamEmoji(player.emoji),
           cash: STARTING_CASH + player.cumulativeProfit,
         }
       : null,
     players: roomPlayers.map((item) => ({
       id: item.id,
       nickname: item.nickname,
+      color: normalizeTeamColor(item.color),
+      emoji: normalizeTeamEmoji(item.emoji),
       cash: STARTING_CASH + item.cumulativeProfit,
       cumulativeRevenue: item.cumulativeRevenue,
       cumulativeProfit: item.cumulativeProfit,
@@ -750,6 +820,8 @@ async function getRoomState(
       .map((item) => ({
         id: item.id,
         nickname: item.nickname,
+        color: normalizeTeamColor(item.color),
+        emoji: normalizeTeamEmoji(item.emoji),
         cash: STARTING_CASH + item.cumulativeProfit,
         cumulativeRevenue: item.cumulativeRevenue,
         cumulativeProfit: item.cumulativeProfit,
@@ -770,19 +842,218 @@ async function getRoomState(
     latestPublicResults: latestResults
       .map((result) => publicResultView(result, roomPlayers))
       .sort((a, b) => b.units - a.units),
-    currentPlayerLatestBreakdown:
-      currentPlayerLatestResult && player
-        ? breakdownView(
-            currentPlayerLatestResult,
-            latestDecisionByPlayer.get(player.id) ?? null
-          )
-        : null,
+    currentPlayerLatestBreakdown,
     allResults: allResults.map(resultView),
     options: {
       products,
       priceTiers,
       districts,
       researchOptions,
+    },
+  };
+}
+
+// Report di debrief (solo professore): aggrega l'intera traiettoria di ogni
+// squadra (decisioni → risultati → ricerche) e ne ricava "lezioni chiave"
+// rule-based, più una sintesi di classe. Tutto in sola lettura: i dati esistono
+// già in D1. Le frasi delle lezioni sono in italiano; la sintesi è strutturata
+// e viene composta lato client (che ha le etichette IT).
+async function getDebrief(roomCode?: string, hostToken?: string) {
+  const db = getDb();
+  const room = await requireRoom(roomCode);
+  if (room.hostToken !== hostToken) {
+    return { error: "Solo il professore può vedere il debrief." };
+  }
+
+  const roomPlayers = await getRoomPlayers(room.id);
+  const decisions = await db
+    .select()
+    .from(quarterDecisions)
+    .where(eq(quarterDecisions.roomId, room.id));
+  const results = await db
+    .select()
+    .from(quarterResults)
+    .where(eq(quarterResults.roomId, room.id));
+  const research = await db
+    .select()
+    .from(researchPurchases)
+    .where(eq(researchPurchases.roomId, room.id));
+
+  const euro = (value: number) => `${Math.round(value).toLocaleString("it-IT")} €`;
+
+  const teams = roomPlayers.map((player) => {
+    const playerDecisions = decisions
+      .filter((row) => row.playerId === player.id)
+      .sort((a, b) => a.quarter - b.quarter);
+    const playerResearch = research.filter((row) => row.playerId === player.id);
+    const resultByQuarter = new Map(
+      results.filter((row) => row.playerId === player.id).map((row) => [row.quarter, row])
+    );
+    const researchByQuarter = new Map<number, string[]>();
+    for (const purchase of playerResearch) {
+      const list = researchByQuarter.get(purchase.quarter) ?? [];
+      list.push(purchase.type);
+      researchByQuarter.set(purchase.quarter, list);
+    }
+
+    const quarters = playerDecisions.map((decision) => {
+      const result = resultByQuarter.get(decision.quarter);
+      const drivers = result
+        ? (JSON.parse(result.data) as Record<string, unknown>)
+        : {};
+      return {
+        quarter: decision.quarter,
+        product: decision.product,
+        priceTier: decision.priceTier,
+        district: decision.district,
+        googleBudget: decision.googleBudget,
+        metaBudget: decision.metaBudget,
+        influencerBudget: decision.influencerBudget,
+        research: researchByQuarter.get(decision.quarter) ?? [],
+        autoSubmitted: decision.autoSubmitted,
+        revenue: result?.revenue ?? null,
+        profit: result?.profit ?? null,
+        units: result?.units ?? null,
+        marketShare: result?.marketShare ?? null,
+        satisfaction: result?.satisfaction ?? null,
+        crowding: numberFrom(drivers.crowding, 1),
+      };
+    });
+
+    // --- Lezioni chiave (rule-based) -------------------------------------
+    const lessons: string[] = [];
+    const played = quarters.filter((item) => item.profit !== null);
+    if (played.length) {
+      const priceChanges = quarters
+        .slice(1)
+        .filter((item, index) => item.priceTier !== quarters[index].priceTier).length;
+      const boughtSegments = playerResearch.some((p) => p.type === "segments");
+      if (priceChanges >= 3 && !boughtSegments) {
+        lessons.push(
+          `Avete cambiato fascia di prezzo ${priceChanges} volte senza mai studiare le preferenze dei segmenti.`
+        );
+      }
+
+      const avgCrowding =
+        played.reduce((sum, item) => sum + item.crowding, 0) / played.length;
+      if (avgCrowding < 0.9) {
+        lessons.push(
+          `Spesso nello stesso quartiere dei rivali (affollamento medio ${avgCrowding.toFixed(
+            2
+          )}): l'affollamento ha ridotto le vendite.`
+        );
+      }
+
+      let concentrated = 0;
+      let spending = 0;
+      for (const item of quarters) {
+        const total = item.googleBudget + item.metaBudget + item.influencerBudget;
+        if (total > 0) {
+          spending += 1;
+          const top = Math.max(item.googleBudget, item.metaBudget, item.influencerBudget);
+          if (top / total > 0.7) concentrated += 1;
+        }
+      }
+      if (spending > 0 && concentrated / spending >= 0.6) {
+        lessons.push(
+          "Budget pubblicitario quasi sempre concentrato su un solo canale: attenzione ai rendimenti decrescenti."
+        );
+      }
+
+      if (playerResearch.length === 0) {
+        lessons.push(
+          "Non avete mai comprato ricerche di mercato: molte decisioni prese al buio."
+        );
+      }
+
+      const autoCount = quarters.filter((item) => item.autoSubmitted).length;
+      if (autoCount > 0) {
+        lessons.push(
+          `${autoCount} ${
+            autoCount === 1 ? "trimestre inviato" : "trimestri inviati"
+          } automaticamente allo scadere del tempo.`
+        );
+      }
+
+      const best = [...played].sort((a, b) => (b.profit ?? 0) - (a.profit ?? 0))[0];
+      const worst = [...played].sort((a, b) => (a.profit ?? 0) - (b.profit ?? 0))[0];
+      if (best && worst && best.quarter !== worst.quarter) {
+        lessons.push(
+          `Miglior trimestre: Q${best.quarter} (${euro(best.profit ?? 0)}); peggiore: Q${
+            worst.quarter
+          } (${euro(worst.profit ?? 0)}).`
+        );
+      }
+    }
+
+    return {
+      playerId: player.id,
+      nickname: player.nickname,
+      color: normalizeTeamColor(player.color),
+      emoji: normalizeTeamEmoji(player.emoji),
+      finalCash: STARTING_CASH + player.cumulativeProfit,
+      cumulativeProfit: player.cumulativeProfit,
+      quarters,
+      lessons: lessons.slice(0, 5),
+    };
+  });
+
+  teams.sort((a, b) => b.finalCash - a.finalCash);
+
+  // --- Sintesi di classe (dati strutturati, testo composto lato client) ---
+  let bestResult: ResultRow | null = null;
+  for (const result of results) {
+    if (!bestResult || result.profit > bestResult.profit) bestResult = result;
+  }
+  const bestTeam = bestResult
+    ? roomPlayers.find((p) => p.id === bestResult!.playerId)
+    : null;
+
+  const districtCounts = new Map<string, number>();
+  for (const decision of decisions) {
+    districtCounts.set(decision.district, (districtCounts.get(decision.district) ?? 0) + 1);
+  }
+  let mostCommonDistrictKey: string | null = null;
+  let mostCommonDistrictCount = 0;
+  for (const [key, count] of districtCounts) {
+    if (count > mostCommonDistrictCount) {
+      mostCommonDistrictCount = count;
+      mostCommonDistrictKey = key;
+    }
+  }
+
+  const teamsNoResearch = teams.filter((team) =>
+    team.quarters.every((quarter) => quarter.research.length === 0)
+  ).length;
+
+  return {
+    room: {
+      code: room.code,
+      status: room.status,
+      currentQuarter: room.currentQuarter,
+      totalQuarters: TOTAL_QUARTERS,
+      mode: normalizeMode(room.mode),
+    },
+    teams,
+    classSummary: {
+      totalTeams: teams.length,
+      winner: teams[0]
+        ? {
+            nickname: teams[0].nickname,
+            emoji: teams[0].emoji,
+            finalCash: teams[0].finalCash,
+          }
+        : null,
+      bestQuarter:
+        bestResult && bestTeam
+          ? {
+              nickname: bestTeam.nickname,
+              quarter: bestResult.quarter,
+              profit: bestResult.profit,
+            }
+          : null,
+      mostCommonDistrictKey,
+      teamsNoResearch,
     },
   };
 }
@@ -908,7 +1179,9 @@ async function insertDecision(
   quarter: number,
   decision: QuarterDecisionInput,
   researchSpend: number,
-  autoSubmitted: boolean
+  autoSubmitted: boolean,
+  rationale: string | null = null,
+  predictedProfit: number | null = null
 ) {
   await getDb().insert(quarterDecisions).values({
     id: id("decision"),
@@ -922,6 +1195,8 @@ async function insertDecision(
     metaBudget: decision.metaBudget,
     influencerBudget: decision.influencerBudget,
     researchSpend,
+    rationale,
+    predictedProfit,
     autoSubmitted,
   });
 }
@@ -957,6 +1232,8 @@ function publicResultView(result: ResultRow, roomPlayers: PlayerDbRow[]) {
   return {
     playerId: result.playerId,
     nickname: player?.nickname ?? "Squadra",
+    color: normalizeTeamColor(player?.color),
+    emoji: normalizeTeamEmoji(player?.emoji),
     quarter: result.quarter,
     units: result.units,
     revenue: result.revenue,
@@ -1000,6 +1277,9 @@ function breakdownView(result: ResultRow, decision: DecisionRow | null) {
 
   return {
     quarter: result.quarter,
+    product: decisionInput?.product ?? null,
+    priceTier: decisionInput?.priceTier ?? null,
+    district: decisionInput?.district ?? null,
     unitPrice,
     units: result.units,
     revenue: result.revenue,
@@ -1017,6 +1297,64 @@ function breakdownView(result: ResultRow, decision: DecisionRow | null) {
       crowding: numberFrom(drivers.crowding, 0),
       autoSubmitted: Boolean(drivers.autoSubmitted),
     },
+  };
+}
+
+// Estende il breakdown del proprio ultimo trimestre con due elementi didattici:
+// il confronto previsto-vs-reale (predict-observe-explain) e il controfattuale
+// "la mossa migliore". Async perché serve lo snapshot di mercato e l'eventuale
+// vincolo di location di QUEL trimestre (non di quello corrente).
+async function buildLatestBreakdown(
+  room: RoomRow,
+  player: PlayerDbRow,
+  result: ResultRow,
+  decision: DecisionRow | null,
+  quarterDecisionsForQuarter: DecisionRow[],
+  quarter: number
+) {
+  const base = breakdownView(result, decision);
+  let alternative: {
+    product: string;
+    priceTier: string;
+    district: string;
+    profit: number;
+    deltaProfit: number;
+  } | null = null;
+
+  if (decision) {
+    const market = await ensureMarketSnapshot(room, quarter);
+    const otherDecisions = quarterDecisionsForQuarter
+      .filter((row) => row.playerId !== player.id)
+      .map(toDecisionInput);
+    const lockedDistrict = await lockedDistrictForPlayer(room.id, player.id, quarter);
+    const best = bestAlternative(
+      player,
+      toDecisionInput(decision),
+      market,
+      otherDecisions,
+      decision.researchSpend,
+      result.profit,
+      lockedDistrict
+    );
+    if (best) {
+      alternative = {
+        product: best.product,
+        priceTier: best.priceTier,
+        district: best.district,
+        profit: best.profit,
+        deltaProfit: best.deltaProfit,
+      };
+    }
+  }
+
+  return {
+    ...base,
+    prediction: {
+      predictedProfit: decision?.predictedProfit ?? null,
+      rationale: decision?.rationale ?? null,
+      actualProfit: result.profit,
+    },
+    bestAlternative: alternative,
   };
 }
 
@@ -1041,6 +1379,8 @@ function buildCompetitorData(
 
     return {
       nickname: player.nickname,
+      color: normalizeTeamColor(player.color),
+      emoji: normalizeTeamEmoji(player.emoji),
       product: decision?.product ?? null,
       priceTier: decision?.priceTier ?? null,
       district: district?.label ?? null,
