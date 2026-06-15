@@ -1307,6 +1307,435 @@ button:focus-visible {
   font-weight: 850;
 }
 
+/* --- Identità di squadra (badge colore + emoji) ------------------------- */
+.team-badge {
+  align-items: center;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12);
+  color: #fff;
+  display: inline-flex;
+  flex-shrink: 0;
+  justify-content: center;
+  line-height: 1;
+}
+
+/* Sovrascrive il cerchietto-rango di .leader-row span sul badge identità. */
+.leader-row .team-badge {
+  background: transparent;
+}
+
+.team-cell {
+  align-items: center;
+  display: inline-flex;
+  gap: 8px;
+}
+
+.quarter-headlines {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+
+.quarter-headlines li {
+  align-items: center;
+  background: var(--mint);
+  border: 1px solid #cfe7d6;
+  border-radius: 8px;
+  color: var(--ink);
+  display: flex;
+  font-size: 0.82rem;
+  font-weight: 700;
+  gap: 8px;
+  padding: 8px 10px;
+}
+
+.quarter-headlines li span {
+  font-size: 1rem;
+}
+
+/* --- Selettore identità all'ingresso ------------------------------------ */
+.identity-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.identity-picker-label {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.identity-preview {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+}
+
+.identity-preview strong {
+  overflow-wrap: anywhere;
+}
+
+.swatch-row,
+.emoji-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.swatch {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  cursor: pointer;
+  height: 26px;
+  padding: 0;
+  width: 26px;
+}
+
+.swatch.active {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 2px #fff inset;
+}
+
+.emoji-option {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 1.05rem;
+  height: 34px;
+  line-height: 1;
+  width: 34px;
+}
+
+.emoji-option.active {
+  background: var(--mint);
+  border-color: var(--mint-strong);
+}
+
+/* --- Predict-observe-explain (Fase 2) ----------------------------------- */
+.commitment {
+  background: #f4f8ff;
+  border: 1px solid #cfe0f5;
+  border-radius: 8px;
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+  padding: 12px;
+}
+
+.commitment legend {
+  color: var(--blue);
+  font-size: 0.74rem;
+  font-weight: 800;
+  padding: 0 4px;
+  text-transform: uppercase;
+}
+
+.commitment label {
+  display: grid;
+  font-size: 0.82rem;
+  font-weight: 700;
+  gap: 4px;
+}
+
+.commitment-hint {
+  color: var(--muted);
+}
+
+.poe-compare {
+  background: #fff8ec;
+  border: 1px solid #f0d9a8;
+  border-radius: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+}
+
+.poe-compare h3 {
+  font-size: 0.9rem;
+  margin: 0 0 6px;
+}
+
+.poe-delta {
+  font-weight: 800;
+  margin: 6px 0 0;
+}
+
+.poe-rationale {
+  color: var(--muted);
+  font-style: italic;
+  margin: 4px 0 0;
+}
+
+.narrative-list {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+
+.narrative-list li {
+  font-size: 0.84rem;
+  line-height: 1.35;
+}
+
+.narrative-list li.good {
+  color: #2f7d54;
+}
+
+.narrative-list li.bad {
+  color: #b8434d;
+}
+
+.best-move {
+  background: var(--mint);
+  border: 1px solid #cfe7d6;
+  border-radius: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+}
+
+.best-move h3 {
+  font-size: 0.9rem;
+  margin: 0 0 6px;
+}
+
+.best-move p {
+  margin: 0;
+}
+
+.best-move.optimal {
+  background: #eef7f0;
+}
+
+/* --- Concept card, glossario, modalità (Fase 3) ------------------------- */
+.concept-card {
+  background: linear-gradient(120deg, #fff4c5 0%, #ffe9d6 100%);
+  border: 1px solid #e2ba3e;
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  margin-bottom: 16px;
+  padding: 14px 16px;
+}
+
+.concept-head {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+}
+
+.concept-eyebrow {
+  color: #8a5a00;
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.concept-dismiss {
+  background: transparent;
+  border: 0;
+  color: #8a5a00;
+  cursor: pointer;
+  font-size: 1.3rem;
+  line-height: 1;
+  padding: 0 4px;
+}
+
+.concept-card h3 {
+  font-size: 1.05rem;
+  margin: 6px 0 4px;
+}
+
+.concept-card p {
+  margin: 0;
+}
+
+.concept-more {
+  background: transparent;
+  border: 0;
+  color: var(--blue);
+  cursor: pointer;
+  font-weight: 800;
+  margin-top: 8px;
+  padding: 0;
+  text-align: left;
+}
+
+.concept-def {
+  background: rgba(255, 255, 255, 0.6);
+  border-radius: 6px;
+  font-size: 0.86rem;
+  margin-top: 6px;
+  padding: 8px 10px;
+}
+
+.glossary {
+  margin-bottom: 16px;
+}
+
+.glossary-toggle {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 800;
+  padding: 10px 14px;
+  width: 100%;
+  text-align: left;
+}
+
+.glossary-list {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 0;
+}
+
+.glossary-list dt {
+  color: var(--ink);
+  font-weight: 800;
+}
+
+.glossary-list dd {
+  color: var(--muted);
+  font-size: 0.88rem;
+  margin: 2px 0 0;
+}
+
+.mode-picker {
+  display: grid;
+  gap: 6px;
+}
+
+.mode-picker-label {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.mode-option {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  text-align: left;
+}
+
+.mode-option strong {
+  font-size: 0.9rem;
+}
+
+.mode-option small {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.mode-option.active {
+  background: var(--mint);
+  border-color: var(--mint-strong);
+}
+
+/* --- Debrief docente (Fase 4) ------------------------------------------- */
+.debrief-panel {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  margin-top: 16px;
+  padding: 16px;
+}
+
+.debrief-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.debrief-summary {
+  background: var(--mint);
+  border: 1px solid #cfe7d6;
+  border-radius: 8px;
+  display: grid;
+  gap: 4px;
+  margin: 8px 0;
+  padding: 10px 12px;
+}
+
+.debrief-summary p {
+  font-size: 0.86rem;
+  margin: 0;
+}
+
+.debrief-team {
+  border-top: 1px solid var(--line);
+  padding: 4px 0;
+}
+
+.debrief-team-head {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+  padding: 8px 0;
+  width: 100%;
+}
+
+.debrief-team-head strong {
+  flex: 1;
+  text-align: left;
+}
+
+.debrief-team-head em {
+  color: var(--mint-strong);
+  font-style: normal;
+  font-weight: 850;
+}
+
+.debrief-lessons {
+  margin: 4px 0 10px;
+  padding-left: 18px;
+}
+
+.debrief-lessons li {
+  font-size: 0.84rem;
+  line-height: 1.4;
+  margin: 3px 0;
+}
+
+.debrief-table {
+  display: grid;
+  gap: 2px;
+  font-size: 0.8rem;
+}
+
+.debrief-row {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: 1.6rem 1.3fr 1fr 1.4fr 1fr 0.7fr;
+  padding: 4px 0;
+}
+
+.debrief-row.heading {
+  color: var(--muted);
+  font-weight: 800;
+  text-transform: uppercase;
+  font-size: 0.68rem;
+}
+
+.debrief-row .danger {
+  color: var(--strawberry);
+}
+
 .cash-history {
   background: #f8fbf8;
   border: 1px solid var(--line);

@@ -4,6 +4,66 @@ export const TOTAL_QUARTERS = 12;
 // profitto (ricavi − costi). Unica leva di bilanciamento del gioco.
 export const STARTING_CASH = 30000;
 
+// Identità di squadra: palette fissa di colori ed emoji-gelato tra cui la
+// squadra sceglie all'ingresso. Fonte unica condivisa tra client (selettore +
+// badge) e server (validazione). Il primo elemento è il default di fallback.
+export const TEAM_COLORS = [
+  "#d95d67",
+  "#4f9d72",
+  "#4f7ea8",
+  "#c28a16",
+  "#8f63b8",
+  "#e8853f",
+  "#2f9c95",
+  "#b84f8a",
+] as const;
+
+export const TEAM_EMOJIS = [
+  "🍦",
+  "🍨",
+  "🍧",
+  "🧁",
+  "🍰",
+  "🥧",
+  "🍒",
+  "🍓",
+  "🍫",
+  "🥶",
+] as const;
+
+export function normalizeTeamColor(value: unknown): string {
+  const candidate = typeof value === "string" ? value : "";
+  return (TEAM_COLORS as readonly string[]).includes(candidate)
+    ? candidate
+    : TEAM_COLORS[0];
+}
+
+export function normalizeTeamEmoji(value: unknown): string {
+  const candidate = typeof value === "string" ? value : "";
+  return (TEAM_EMOJIS as readonly string[]).includes(candidate)
+    ? candidate
+    : TEAM_EMOJIS[0];
+}
+
+// Modalità didattiche (scaffolding) scelte dal professore alla creazione.
+// Cambiano solo le affordance dell'interfaccia e la durata del turno; il motore
+// economico resta identico. "standard" è il default e l'attuale comportamento.
+export const ROOM_MODES = ["guided", "standard", "advanced"] as const;
+export type RoomMode = (typeof ROOM_MODES)[number];
+export const DEFAULT_TURN_DURATION_SECONDS = 300;
+
+export function normalizeMode(value: unknown): RoomMode {
+  return (ROOM_MODES as readonly string[]).includes(value as string)
+    ? (value as RoomMode)
+    : "standard";
+}
+
+export function turnDurationForMode(mode: RoomMode): number {
+  if (mode === "guided") return 420; // più tempo per ragionare con i suggerimenti
+  if (mode === "advanced") return 180; // ritmo serrato, niente aiuti
+  return DEFAULT_TURN_DURATION_SECONDS;
+}
+
 export const products = [
   {
     key: "classic",
@@ -424,6 +484,68 @@ export function evaluateQuarter(
       autoSubmitted: false,
     },
   };
+}
+
+export type BestAlternative = {
+  product: ProductKey;
+  priceTier: PriceKey;
+  district: DistrictKey;
+  profit: number;
+  deltaProfit: number;
+};
+
+// Controfattuale didattico ("la mossa migliore"): data la situazione reale del
+// trimestre (mercato, scelte dei rivali, budget pubblicitari e ricerche già
+// spesi), qual era la combinazione prodotto×prezzo×quartiere a profitto
+// massimo? Tiene fissi i budget e le scelte altrui — è la miglior risposta a
+// ciò che è accaduto — e rispetta il vincolo di location bloccata in Q2–Q4.
+// Lo spazio è piccolo (≤ 4×4×5 = 80 combinazioni): forza bruta che riusa
+// `evaluateQuarter`, così il confronto è coerente col calcolo reale.
+export function bestAlternative(
+  player: PlayerRow,
+  decision: QuarterDecisionInput,
+  market: MarketSnapshot,
+  otherDecisions: QuarterDecisionInput[],
+  researchSpend: number,
+  actualProfit: number,
+  lockedDistrict?: DistrictKey | null
+): BestAlternative | null {
+  const candidateDistricts: DistrictKey[] = lockedDistrict
+    ? [lockedDistrict]
+    : districts.map((item) => item.key);
+
+  let best: BestAlternative | null = null;
+  for (const product of products) {
+    for (const price of priceTiers) {
+      for (const districtKey of candidateDistricts) {
+        const candidate: QuarterDecisionInput = {
+          product: product.key,
+          priceTier: price.key,
+          district: districtKey,
+          googleBudget: decision.googleBudget,
+          metaBudget: decision.metaBudget,
+          influencerBudget: decision.influencerBudget,
+        };
+        const result = evaluateQuarter(
+          player,
+          candidate,
+          market,
+          [...otherDecisions, candidate],
+          researchSpend
+        );
+        if (!best || result.profit > best.profit) {
+          best = {
+            product: product.key,
+            priceTier: price.key,
+            district: districtKey,
+            profit: result.profit,
+            deltaProfit: round(result.profit - actualProfit, 2),
+          };
+        }
+      }
+    }
+  }
+  return best;
 }
 
 export type QuarterProjection = {

@@ -5,6 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   firstQuarterOfYear,
   projectQuarter,
+  TEAM_COLORS,
+  TEAM_EMOJIS,
   type QuarterDecisionInput,
 } from "@/lib/game";
 
@@ -13,6 +15,7 @@ type ApiState = {
     code: string;
     hostName: string;
     status: "lobby" | "active" | "complete";
+    mode: "guided" | "standard" | "advanced";
     currentQuarter: number;
     totalQuarters: number;
     startingCash: number;
@@ -22,10 +25,18 @@ type ApiState = {
     serverNow: string;
   };
   isHost: boolean;
-  currentPlayer: null | { id: string; nickname: string; cash: number };
+  currentPlayer: null | {
+    id: string;
+    nickname: string;
+    color: string;
+    emoji: string;
+    cash: number;
+  };
   players: Array<{
     id: string;
     nickname: string;
+    color: string;
+    emoji: string;
     cash: number;
     cumulativeRevenue: number;
     cumulativeProfit: number;
@@ -34,6 +45,8 @@ type ApiState = {
   leaderboard: Array<{
     id: string;
     nickname: string;
+    color: string;
+    emoji: string;
     cash: number;
     cumulativeRevenue: number;
     cumulativeProfit: number;
@@ -73,6 +86,8 @@ type ApiState = {
       | null
       | Array<{
           nickname: string;
+          color?: string;
+          emoji?: string;
           product?: string | null;
           priceTier?: string | null;
           district?: string | null;
@@ -96,6 +111,8 @@ type ApiState = {
   latestPublicResults: Array<{
     playerId: string;
     nickname: string;
+    color: string;
+    emoji: string;
     quarter: number;
     units: number;
     revenue: number;
@@ -105,6 +122,9 @@ type ApiState = {
   }>;
   currentPlayerLatestBreakdown: null | {
     quarter: number;
+    product: string | null;
+    priceTier: string | null;
+    district: string | null;
     unitPrice: number;
     units: number;
     revenue: number;
@@ -121,6 +141,18 @@ type ApiState = {
       adLift: number;
       crowding: number;
       autoSubmitted: boolean;
+    };
+    prediction: {
+      predictedProfit: number | null;
+      rationale: string | null;
+      actualProfit: number;
+    };
+    bestAlternative: null | {
+      product: string;
+      priceTier: string;
+      district: string;
+      profit: number;
+      deltaProfit: number;
     };
   };
   allResults: Array<{
@@ -161,6 +193,49 @@ type Decision = {
   googleBudget: number;
   metaBudget: number;
   influencerBudget: number;
+};
+
+type DebriefData = {
+  room: {
+    code: string;
+    status: string;
+    currentQuarter: number;
+    totalQuarters: number;
+    mode: string;
+  };
+  teams: Array<{
+    playerId: string;
+    nickname: string;
+    color: string;
+    emoji: string;
+    finalCash: number;
+    cumulativeProfit: number;
+    quarters: Array<{
+      quarter: number;
+      product: string;
+      priceTier: string;
+      district: string;
+      googleBudget: number;
+      metaBudget: number;
+      influencerBudget: number;
+      research: string[];
+      autoSubmitted: boolean;
+      revenue: number | null;
+      profit: number | null;
+      units: number | null;
+      marketShare: number | null;
+      satisfaction: number | null;
+      crowding: number;
+    }>;
+    lessons: string[];
+  }>;
+  classSummary: {
+    totalTeams: number;
+    winner: null | { nickname: string; emoji: string; finalCash: number };
+    bestQuarter: null | { nickname: string; quarter: number; profit: number };
+    mostCommonDistrictKey: string | null;
+    teamsNoResearch: number;
+  };
 };
 
 const starterDecision: Decision = {
@@ -242,6 +317,128 @@ const EVENT_IT: Record<string, { name: string; note: string }> = {
     note: "I contenuti virali sui gusti aumentano la resa di Meta e Influencer.",
   },
 };
+
+// Glossario didattico: termini chiave del business game in italiano.
+const GLOSSARY: Array<{ term: string; def: string }> = [
+  {
+    term: "4P (marketing mix)",
+    def: "Le quattro leve del marketing: Prodotto, Prezzo, Luogo (Place) e Promozione. Vanno decise insieme e in modo coerente.",
+  },
+  {
+    term: "Segmentazione",
+    def: "Dividere i clienti in gruppi con bisogni simili (famiglie, professionisti, turisti, studenti). Ogni quartiere ha un mix diverso.",
+  },
+  {
+    term: "Elasticità al prezzo",
+    def: "Quanto la domanda cambia al variare del prezzo. Alcuni segmenti (studenti) sono molto sensibili, altri (professionisti) meno.",
+  },
+  {
+    term: "Margine vs volume",
+    def: "Prezzi alti danno margine maggiore ma vendono meno unità; prezzi bassi il contrario. Il profitto dipende dall'equilibrio tra i due.",
+  },
+  {
+    term: "Stagionalità",
+    def: "La domanda cambia con le stagioni: l'estate spinge i consumi, l'inverno li frena.",
+  },
+  {
+    term: "Rendimenti decrescenti",
+    def: "Raddoppiare il budget pubblicitario non raddoppia le vendite: ogni euro in più rende un po' meno del precedente.",
+  },
+  {
+    term: "Mix dei canali",
+    def: "Google, Meta e Influencer hanno rese diverse a seconda dell'evento. Distribuire il budget riduce il rischio.",
+  },
+  {
+    term: "Posizionamento",
+    def: "Quanto il prodotto scelto si adatta al pubblico del quartiere (product fit). Il prodotto giusto nel posto giusto vende di più.",
+  },
+  {
+    term: "Affollamento",
+    def: "Se troppe squadre scelgono lo stesso quartiere si dividono i clienti e vendono tutte di meno (saturazione del mercato).",
+  },
+  {
+    term: "Valore dell'informazione",
+    def: "Le ricerche di mercato costano ma riducono l'incertezza: vanno comprate quando il beneficio supera il costo.",
+  },
+  {
+    term: "Quota di mercato",
+    def: "La percentuale di gelati venduti da una squadra sul totale del trimestre.",
+  },
+  {
+    term: "Gestione della cassa",
+    def: "Il profitto di ogni trimestre si somma alla cassa, che finanzia gli investimenti successivi. Andare in rosso limita le mosse.",
+  },
+];
+
+// Curriculum: un concetto per trimestre (progressione didattica, indipendente
+// dagli eventi casuali). `term` rimanda alla voce di glossario corrispondente.
+const CONCEPTS: Array<{ title: string; body: string; term: string }> = [
+  {
+    title: "Le 4P del marketing mix",
+    body: "Ogni trimestre decidete Prodotto, Prezzo, Luogo e Promozione. La chiave non è una leva sola, ma la loro coerenza.",
+    term: "4P (marketing mix)",
+  },
+  {
+    title: "Segmentazione e target",
+    body: "I quartieri hanno pubblici diversi. Scegliete il prodotto pensando a chi frequenta quella zona.",
+    term: "Segmentazione",
+  },
+  {
+    title: "Elasticità della domanda al prezzo",
+    body: "Alzare il prezzo non sempre conviene: i clienti sensibili comprano di meno. Osservate come reagisce la domanda.",
+    term: "Elasticità al prezzo",
+  },
+  {
+    title: "Margine contro volume",
+    body: "Prezzo alto = margine alto ma poche unità; prezzo basso = tante unità ma margine ridotto. Dove sta il vostro profitto?",
+    term: "Margine vs volume",
+  },
+  {
+    title: "Stagionalità della domanda",
+    body: "Inizia un nuovo anno: la stagione cambia la domanda di base. Adattate prezzo e budget al periodo.",
+    term: "Stagionalità",
+  },
+  {
+    title: "Rendimenti decrescenti della pubblicità",
+    body: "Concentrare tutto il budget su un solo canale rende sempre meno. Provate a distribuirlo.",
+    term: "Rendimenti decrescenti",
+  },
+  {
+    title: "Il mix dei canali pubblicitari",
+    body: "Google, Meta e Influencer non rendono uguale: l'evento del trimestre premia canali diversi.",
+    term: "Mix dei canali",
+  },
+  {
+    title: "Posizionamento del prodotto",
+    body: "Il prodotto giusto nel quartiere giusto (product fit) moltiplica le vendite. Verificate l'abbinamento.",
+    term: "Posizionamento",
+  },
+  {
+    title: "Saturazione e affollamento",
+    body: "Se finite nello stesso quartiere dei rivali vi dividete i clienti. A volte conviene differenziarsi.",
+    term: "Affollamento",
+  },
+  {
+    title: "Il valore dell'informazione",
+    body: "Le ricerche costano ma riducono l'incertezza. Comprate quelle che valgono più del loro prezzo.",
+    term: "Valore dell'informazione",
+  },
+  {
+    title: "Gestione della cassa",
+    body: "Investire troppo svuota la cassa; investire poco frena la crescita. Tenete d'occhio la liquidità.",
+    term: "Gestione della cassa",
+  },
+  {
+    title: "Vantaggio competitivo: il bilancio finale",
+    body: "Ultimo trimestre: vince chi ha gestito meglio le 4P nel tempo. Massimizzate il risultato.",
+    term: "Quota di mercato",
+  },
+];
+
+function conceptForQuarter(quarter: number) {
+  const index = Math.min(Math.max(1, quarter), CONCEPTS.length) - 1;
+  return CONCEPTS[index];
+}
 
 const CASH_CHART_COLORS = [
   "#d95d67",
@@ -352,15 +549,6 @@ function scaleDecisionForCash(
 }
 
 function buildCashHistory(state: ApiState): CashHistorySeries[] {
-  const colorByPlayerId = new Map(
-    [...state.players]
-      .sort((a, b) => a.id.localeCompare(b.id))
-      .map((player, index) => [
-        player.id,
-        CASH_CHART_COLORS[index % CASH_CHART_COLORS.length],
-      ])
-  );
-
   return state.leaderboard.map((player, index) => {
     const results = state.allResults
       .filter((result) => result.playerId === player.id)
@@ -376,9 +564,9 @@ function buildCashHistory(state: ApiState): CashHistorySeries[] {
     return {
       playerId: player.id,
       nickname: player.nickname,
-      color:
-        colorByPlayerId.get(player.id) ??
-        CASH_CHART_COLORS[index % CASH_CHART_COLORS.length],
+      // Il colore della linea coincide col badge della squadra (identità
+      // condivisa); fallback alla palette del grafico per righe vecchie.
+      color: player.color || CASH_CHART_COLORS[index % CASH_CHART_COLORS.length],
       points,
     };
   });
@@ -410,6 +598,191 @@ function emptySession() {
   };
 }
 
+// Badge identità: emoji su pastiglia colorata. Usato in leaderboard, vendite,
+// benchmark concorrenti e nel breakdown. `color`/`emoji` possono mancare per
+// squadre vecchie: si applica un fallback neutro.
+function TeamBadge({
+  color,
+  emoji,
+  size = 26,
+}: {
+  color?: string | null;
+  emoji?: string | null;
+  size?: number;
+}) {
+  const safeColor = color || TEAM_COLORS[0];
+  const safeEmoji = emoji || TEAM_EMOJIS[0];
+  return (
+    <span
+      className="team-badge"
+      style={{
+        backgroundColor: safeColor,
+        width: size,
+        height: size,
+        fontSize: Math.round(size * 0.56),
+      }}
+      aria-hidden="true"
+    >
+      {safeEmoji}
+    </span>
+  );
+}
+
+// Conteggio animato verso `value`. Riparte quando cambia `resetKey` (il
+// trimestre), così il reveal dei risultati "scorre" a ogni nuovo turno.
+function useCountUp(value: number, resetKey: string, durationMs = 900) {
+  const [display, setDisplay] = useState(value);
+  const fromRef = useRef(value);
+
+  useEffect(() => {
+    const from = fromRef.current;
+    const start =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    let raf = 0;
+
+    const tick = (now: number) => {
+      const elapsed = now - start;
+      const t = Math.min(1, elapsed / durationMs);
+      // easeOutCubic per un arrivo morbido.
+      const eased = 1 - Math.pow(1 - t, 3);
+      const current = from + (value - from) * eased;
+      setDisplay(current);
+      if (t < 1) {
+        raf = requestAnimationFrame(tick);
+      } else {
+        fromRef.current = value;
+      }
+    };
+
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+    // resetKey è incluso di proposito: forza il riavvio dell'animazione a ogni
+    // nuovo trimestre anche quando il valore numerico non cambia.
+  }, [value, resetKey, durationMs]);
+
+  return display;
+}
+
+// "Titoli del trimestre": superlativi calcolati dai risultati pubblici
+// dell'ultimo trimestre (più cassa via profitto, quota di mercato, clienti più
+// felici). Solo presentazione, nessuna chiamata extra.
+function quarterHeadlines(state: ApiState) {
+  const results = state.latestPublicResults;
+  if (!results.length) return [] as Array<{ icon: string; text: string }>;
+
+  const headlines: Array<{ icon: string; text: string }> = [];
+  const byProfit = [...results].sort((a, b) => b.profit - a.profit)[0];
+  const byShare = [...results].sort((a, b) => b.marketShare - a.marketShare)[0];
+  const bySatisfaction = [...results].sort(
+    (a, b) => b.satisfaction - a.satisfaction
+  )[0];
+
+  if (byProfit && byProfit.profit > 0) {
+    headlines.push({
+      icon: "💸",
+      text: `${byProfit.emoji} ${byProfit.nickname} guida il trimestre con ${money(
+        byProfit.profit
+      )} di profitto`,
+    });
+  }
+  if (byShare) {
+    headlines.push({
+      icon: "🏆",
+      text: `${byShare.emoji} ${byShare.nickname} conquista il ${Math.round(
+        byShare.marketShare * 100
+      )}% del mercato`,
+    });
+  }
+  if (bySatisfaction && bySatisfaction.playerId !== byShare?.playerId) {
+    headlines.push({
+      icon: "😋",
+      text: `${bySatisfaction.emoji} Clienti più felici da ${bySatisfaction.nickname} (${Math.round(
+        bySatisfaction.satisfaction
+      )}%)`,
+    });
+  }
+
+  return headlines;
+}
+
+// Card "Concetto del trimestre": nominata e spiegata la nozione in gioco, con
+// rimando al glossario. Nascosta in modalità avanzata; dismissibile in standard,
+// sempre visibile in guidata.
+function ConceptCard({ state }: { state: ApiState }) {
+  const [dismissedQuarter, setDismissedQuarter] = useState(0);
+  const [showDef, setShowDef] = useState(false);
+
+  if (state.room.status !== "active" || state.room.mode === "advanced") {
+    return null;
+  }
+
+  const quarter = state.room.currentQuarter;
+  const concept = conceptForQuarter(quarter);
+  const canDismiss = state.room.mode !== "guided";
+  if (canDismiss && dismissedQuarter === quarter) return null;
+
+  const glossaryEntry = GLOSSARY.find((entry) => entry.term === concept.term);
+
+  return (
+    <section className="concept-card">
+      <div className="concept-head">
+        <span className="concept-eyebrow">💡 Concetto del trimestre</span>
+        {canDismiss ? (
+          <button
+            className="concept-dismiss"
+            type="button"
+            aria-label="Nascondi il concetto"
+            onClick={() => setDismissedQuarter(quarter)}
+          >
+            ×
+          </button>
+        ) : null}
+      </div>
+      <h3>{concept.title}</h3>
+      <p>{concept.body}</p>
+      {glossaryEntry ? (
+        <>
+          <button
+            className="concept-more"
+            type="button"
+            aria-expanded={showDef}
+            onClick={() => setShowDef((value) => !value)}
+          >
+            {showDef ? "Nascondi definizione" : `📖 ${glossaryEntry.term}`}
+          </button>
+          {showDef ? <p className="concept-def">{glossaryEntry.def}</p> : null}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function Glossary() {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="glossary">
+      <button
+        className="glossary-toggle"
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        📚 Glossario {open ? "▲" : "▼"}
+      </button>
+      {open ? (
+        <dl className="glossary-list">
+          {GLOSSARY.map((entry) => (
+            <div key={entry.term}>
+              <dt>{entry.term}</dt>
+              <dd>{entry.def}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+    </section>
+  );
+}
+
 export default function GameClient() {
   const [initialSession] = useState(emptySession);
   const [showSplash, setShowSplash] = useState(true);
@@ -417,13 +790,25 @@ export default function GameClient() {
     initialSession.mode
   );
   const [instructorName, setInstructorName] = useState("Professore");
+  const [roomMode, setRoomMode] = useState<"guided" | "standard" | "advanced">(
+    "standard"
+  );
   const [nickname, setNickname] = useState("");
+  const [teamColor, setTeamColor] = useState<string>(TEAM_COLORS[0]);
+  const [teamEmoji, setTeamEmoji] = useState<string>(TEAM_EMOJIS[0]);
   const [joinCode, setJoinCode] = useState(initialSession.roomCode);
   const [roomCode, setRoomCode] = useState(initialSession.roomCode);
   const [hostToken, setHostToken] = useState(initialSession.hostToken);
   const [playerToken, setPlayerToken] = useState(initialSession.playerToken);
   const [state, setState] = useState<ApiState | null>(null);
   const [decision, setDecision] = useState<Decision>(starterDecision);
+  const [rationale, setRationale] = useState("");
+  // null = la squadra non ha ancora toccato il campo (useremo la stima del
+  // forecast come previsione implicita); un numero = previsione esplicita.
+  const [predictedProfit, setPredictedProfit] = useState<number | null>(null);
+  // Trimestre a cui si riferiscono strategia e previsione: cambiandolo si
+  // azzerano (pattern "adjust state during render" di React).
+  const [committedQuarter, setCommittedQuarter] = useState(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [clockNow, setClockNow] = useState(() => Date.now());
@@ -497,6 +882,16 @@ export default function GameClient() {
     };
   }, [loadState, pollIntervalMs, roomCode]);
 
+  // Azzera strategia e previsione a ogni nuovo trimestre: sono dichiarazioni
+  // valide solo per il turno in corso. Reset durante il render (pattern React),
+  // così evitiamo un setState dentro a useEffect.
+  const currentQuarter = state?.room.currentQuarter ?? 0;
+  if (currentQuarter !== committedQuarter) {
+    setCommittedQuarter(currentQuarter);
+    setRationale("");
+    setPredictedProfit(null);
+  }
+
   const api = useCallback(async (payload: Record<string, unknown>) => {
     setBusy(true);
     setError("");
@@ -543,6 +938,13 @@ export default function GameClient() {
     }
   }, []);
 
+  const fetchDebrief = useCallback(async (): Promise<DebriefData | null> => {
+    if (!roomCode || !hostToken) return null;
+    const data = await api({ action: "getDebrief", roomCode, hostToken });
+    if (!data || data.error) return null;
+    return data as DebriefData;
+  }, [api, hostToken, roomCode]);
+
   const currentPlayerResult = useMemo(() => {
     if (!state?.currentPlayer) return null;
     return state.latestResults.find(
@@ -573,6 +975,13 @@ export default function GameClient() {
   const remainingCash = availableCash - adSpend - researchSpend;
   const projectedCash = remainingCash - selectedRent;
   const isSubmitted = Boolean(state?.playerDecision);
+  // Previsione di profitto: se la squadra non inserisce un valore proprio, usiamo
+  // la stima puntuale del forecast come previsione implicita da confrontare poi.
+  const predictedProfitDefault =
+    state?.currentPlayer && state.room.status === "active"
+      ? Math.round(forecastFor(state, effectiveDecision, researchSpend).profit)
+      : null;
+  const predictedProfitToSubmit = predictedProfit ?? predictedProfitDefault;
   const stateRoomCode = state?.room.code ?? "";
   const serverClockNow = serverClockBase
     ? serverClockBase.serverNowMs + (clockNow - serverClockBase.receivedAtMs)
@@ -642,6 +1051,8 @@ export default function GameClient() {
           playerToken,
           autoSubmit,
           decision: decisionToSubmit,
+          rationale: rationale.trim() || undefined,
+          predictedProfit: predictedProfitToSubmit ?? undefined,
         });
 
         if (!data?.error && activeDraftKey) {
@@ -653,7 +1064,14 @@ export default function GameClient() {
         submitInFlightRef.current = false;
       }
     },
-    [activeDraftKey, api, playerToken, stateRoomCode]
+    [
+      activeDraftKey,
+      api,
+      playerToken,
+      stateRoomCode,
+      rationale,
+      predictedProfitToSubmit,
+    ]
   );
 
   useEffect(() => {
@@ -778,13 +1196,48 @@ export default function GameClient() {
                     onChange={(event) => setInstructorName(event.target.value)}
                   />
                 </label>
+                <div className="mode-picker">
+                  <span className="mode-picker-label">Livello della classe</span>
+                  {(
+                    [
+                      {
+                        key: "guided",
+                        label: "Guidata",
+                        hint: "Concetti e suggerimenti sempre visibili, turni da 7 min.",
+                      },
+                      {
+                        key: "standard",
+                        label: "Standard",
+                        hint: "Esperienza classica, turni da 5 min.",
+                      },
+                      {
+                        key: "advanced",
+                        label: "Avanzata",
+                        hint: "Niente aiuti né previsione, turni da 3 min.",
+                      },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.key}
+                      type="button"
+                      className={`mode-option${roomMode === option.key ? " active" : ""}`}
+                      aria-pressed={roomMode === option.key}
+                      onClick={() => setRoomMode(option.key)}
+                    >
+                      <strong>{option.label}</strong>
+                      <small>{option.hint}</small>
+                    </button>
+                  ))}
+                </div>
                 <button
                   className="primary-button"
                   disabled={busy}
                   onClick={() =>
-                    api({ action: "createRoom", instructorName }).then(() =>
-                      setMode("instructor")
-                    )
+                    api({
+                      action: "createRoom",
+                      instructorName,
+                      mode: roomMode,
+                    }).then(() => setMode("instructor"))
                   }
                   type="button"
                 >
@@ -816,6 +1269,50 @@ export default function GameClient() {
                   placeholder="Es. Gelato Team"
                 />
               </label>
+              <div className="identity-picker">
+                <span className="identity-picker-label">
+                  Scegli colore ed emblema
+                </span>
+                <div className="identity-preview">
+                  <TeamBadge color={teamColor} emoji={teamEmoji} size={34} />
+                  <strong>{nickname.trim() || "La tua squadra"}</strong>
+                </div>
+                <div
+                  className="swatch-row"
+                  role="radiogroup"
+                  aria-label="Colore squadra"
+                >
+                  {TEAM_COLORS.map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      className={`swatch${teamColor === color ? " active" : ""}`}
+                      style={{ backgroundColor: color }}
+                      aria-label={`Colore ${color}`}
+                      aria-pressed={teamColor === color}
+                      onClick={() => setTeamColor(color)}
+                    />
+                  ))}
+                </div>
+                <div
+                  className="emoji-row"
+                  role="radiogroup"
+                  aria-label="Emblema squadra"
+                >
+                  {TEAM_EMOJIS.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      className={`emoji-option${teamEmoji === emoji ? " active" : ""}`}
+                      aria-label={`Emblema ${emoji}`}
+                      aria-pressed={teamEmoji === emoji}
+                      onClick={() => setTeamEmoji(emoji)}
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <button
                 className="primary-button"
                 disabled={busy}
@@ -824,6 +1321,8 @@ export default function GameClient() {
                     action: "joinRoom",
                     roomCode: joinCode,
                     nickname,
+                    color: teamColor,
+                    emoji: teamEmoji,
                   }).then(() => setMode("player"))
                 }
                 type="button"
@@ -865,7 +1364,9 @@ export default function GameClient() {
               turnRemainingSeconds={turnRemainingSeconds}
             />
           ) : null}
+          {state ? <ConceptCard state={state} /> : null}
           <HowToPlay />
+          <Glossary />
           <CityMap state={state} decision={effectiveDecision} setDecision={setDecision} />
           {state ? (
             <MarketBoard state={state} />
@@ -886,6 +1387,9 @@ export default function GameClient() {
           {state ? (
             <>
               <Leaderboard state={state} />
+              {state.isHost ? (
+                <DebriefPanel state={state} fetchDebrief={fetchDebrief} />
+              ) : null}
               {mode === "player" && state.room.status === "active" ? (
                 <DecisionPanel
                   state={state}
@@ -900,6 +1404,11 @@ export default function GameClient() {
                   isSubmitted={isSubmitted}
                   busy={busy}
                   turnRemainingSeconds={turnRemainingSeconds}
+                  rationale={rationale}
+                  setRationale={setRationale}
+                  predictedProfit={predictedProfit}
+                  setPredictedProfit={setPredictedProfit}
+                  predictedProfitDefault={predictedProfitDefault}
                   purchaseResearch={(researchType) =>
                     api({
                       action: "purchaseResearch",
@@ -1615,8 +2124,15 @@ function ResearchSummary({ state }: { state: ApiState }) {
                   {competitors.map((competitor) => (
                     <tr key={competitor.nickname}>
                       <td>
-                        {competitor.nickname}
-                        {competitor.fromPreviousQuarter ? " *" : ""}
+                        <span className="team-cell">
+                          <TeamBadge
+                            color={competitor.color}
+                            emoji={competitor.emoji}
+                            size={20}
+                          />
+                          {competitor.nickname}
+                          {competitor.fromPreviousQuarter ? " *" : ""}
+                        </span>
                       </td>
                       <td>
                         {competitor.product
@@ -1657,6 +2173,7 @@ function ResearchSummary({ state }: { state: ApiState }) {
 
 function Leaderboard({ state }: { state: ApiState }) {
   const cashHistory = buildCashHistory(state);
+  const headlines = quarterHeadlines(state);
 
   return (
     <section className="score-panel">
@@ -1664,6 +2181,16 @@ function Leaderboard({ state }: { state: ApiState }) {
         <p className="eyebrow">Condizione di vittoria</p>
         <h2>🍨 Classifica cassa</h2>
       </div>
+      {headlines.length ? (
+        <ul className="quarter-headlines">
+          {headlines.map((headline) => (
+            <li key={headline.text}>
+              <span aria-hidden="true">{headline.icon}</span>
+              {headline.text}
+            </li>
+          ))}
+        </ul>
+      ) : null}
       <CashHistoryChart series={cashHistory} hasResults={state.allResults.length > 0} />
       <LatestSalesTable results={state.latestPublicResults} />
       <div className="leaderboard-list">
@@ -1671,6 +2198,7 @@ function Leaderboard({ state }: { state: ApiState }) {
           state.leaderboard.map((player, index) => (
             <div className="leader-row" key={player.id}>
               <span>{index + 1}</span>
+              <TeamBadge color={player.color} emoji={player.emoji} />
               <strong>{player.nickname}</strong>
               <em className={player.cash < 0 ? "danger" : ""}>{money(player.cash)}</em>
             </div>
@@ -1713,7 +2241,10 @@ function LatestSalesTable({
         </div>
         {results.map((result) => (
           <div className="public-results-row" key={result.playerId}>
-            <strong>{result.nickname}</strong>
+            <strong className="team-cell">
+              <TeamBadge color={result.color} emoji={result.emoji} size={22} />
+              {result.nickname}
+            </strong>
             <span>{result.units.toLocaleString("it-IT")}</span>
             <span>{money(result.revenue)}</span>
             <span className={result.profit < 0 ? "danger" : ""}>
@@ -1866,37 +2397,28 @@ function CashHistoryChart({
   );
 }
 
-function QuarterForecast({
-  state,
-  decision,
-  researchSpend,
-}: {
-  state: ApiState;
-  decision: Decision;
-  researchSpend: number;
-}) {
+// Proiezione (gelati/ricavi/profitto con banda) dalla scelta corrente, usando
+// solo i dati di mercato già rivelati. Estratta a livello di modulo così la
+// usano sia il forecast a schermo sia il default della previsione di profitto.
+function forecastFor(state: ApiState, decision: Decision, researchSpend: number) {
   const baseline = state.market.baseline;
   const selectedDistrict =
     state.options.districts.find((d) => d.key === decision.district) ?? null;
   const revealedTraffic =
     state.market.traffic?.find((t) => t.key === decision.district) ?? null;
   const trafficKnown = Boolean(state.market.traffic);
-  const channelsKnown = Boolean(state.market.channels);
-  const competitorsKnown = Boolean(state.market.competitors);
-  const adSpend =
-    decision.googleBudget + decision.metaBudget + decision.influencerBudget;
 
   // Con la ricerca «concorrenti» posso stimare l'affollamento dal numero di
   // rivali nello stesso quartiere (stessa formula del motore).
   let crowding: number | null = null;
-  if (competitorsKnown && state.market.competitors) {
+  if (state.market.competitors) {
     const sameDistrict = state.market.competitors.filter(
       (competitor) => competitor.districtKey === decision.district
     ).length;
     crowding = Math.max(0.64, Math.min(1, 1 - Math.max(0, sameDistrict - 1) * 0.08));
   }
 
-  const projection = projectQuarter(
+  return projectQuarter(
     {
       product: decision.product as QuarterDecisionInput["product"],
       priceTier: decision.priceTier as QuarterDecisionInput["priceTier"],
@@ -1916,46 +2438,80 @@ function QuarterForecast({
       researchSpend,
     }
   );
+}
+
+function QuarterForecast({
+  state,
+  decision,
+  researchSpend,
+}: {
+  state: ApiState;
+  decision: Decision;
+  researchSpend: number;
+}) {
+  const trafficKnown = Boolean(state.market.traffic);
+  const channelsKnown = Boolean(state.market.channels);
+  const competitorsKnown = Boolean(state.market.competitors);
+  const adSpend =
+    decision.googleBudget + decision.metaBudget + decision.influencerBudget;
+
+  const projection = forecastFor(state, decision, researchSpend);
+
+  // In modalità avanzata niente stampelle: si nascondono banda di incertezza e
+  // suggerimenti, restano solo le stime puntuali.
+  const advanced = state.room.mode === "advanced";
 
   const hints: string[] = [];
-  if (!trafficKnown) hints.push("«Mappa traffico» per il traffico reale del quartiere");
-  if (!channelsKnown && adSpend > 0)
-    hints.push("«Previsione canali» per la resa di ogni canale pubblicitario");
-  if (!competitorsKnown) hints.push("«Benchmark concorrenti» per stimare l'affollamento");
+  if (!advanced) {
+    if (!trafficKnown) hints.push("«Mappa traffico» per il traffico reale del quartiere");
+    if (!channelsKnown && adSpend > 0)
+      hints.push("«Previsione canali» per la resa di ogni canale pubblicitario");
+    if (!competitorsKnown) hints.push("«Benchmark concorrenti» per stimare l'affollamento");
+  }
 
   return (
     <div className="forecast">
       <div className="forecast-head">
         <span>🔮 Previsione del trimestre</span>
-        <small>Stima dalle tue scelte attuali · l&apos;intervallo è l&apos;incertezza</small>
+        <small>
+          {advanced
+            ? "Stima puntuale dalle tue scelte attuali"
+            : "Stima dalle tue scelte attuali · l'intervallo è l'incertezza"}
+        </small>
       </div>
       <div className="forecast-grid">
         <div>
           <small>Gelati</small>
           <strong>{projection.units.toLocaleString("it-IT")}</strong>
-          <em>
-            {projection.unitsLow.toLocaleString("it-IT")}–
-            {projection.unitsHigh.toLocaleString("it-IT")}
-          </em>
+          {advanced ? null : (
+            <em>
+              {projection.unitsLow.toLocaleString("it-IT")}–
+              {projection.unitsHigh.toLocaleString("it-IT")}
+            </em>
+          )}
         </div>
         <div>
           <small>Ricavi</small>
           <strong>{money(projection.revenue)}</strong>
-          <em>
-            {money(projection.revenueLow)}–{money(projection.revenueHigh)}
-          </em>
+          {advanced ? null : (
+            <em>
+              {money(projection.revenueLow)}–{money(projection.revenueHigh)}
+            </em>
+          )}
         </div>
         <div>
           <small>Profitto</small>
           <strong className={projection.profit < 0 ? "danger" : ""}>
             {money(projection.profit)}
           </strong>
-          <em>
-            {money(projection.profitLow)}–{money(projection.profitHigh)}
-          </em>
+          {advanced ? null : (
+            <em>
+              {money(projection.profitLow)}–{money(projection.profitHigh)}
+            </em>
+          )}
         </div>
       </div>
-      {hints.length ? (
+      {advanced ? null : hints.length ? (
         <ul className="forecast-hints">
           {hints.map((hint) => (
             <li key={hint}>🔎 Compra {hint}.</li>
@@ -1981,6 +2537,11 @@ function DecisionPanel({
   isSubmitted,
   busy,
   turnRemainingSeconds,
+  rationale,
+  setRationale,
+  predictedProfit,
+  setPredictedProfit,
+  predictedProfitDefault,
   purchaseResearch,
   submit,
 }: {
@@ -1996,6 +2557,11 @@ function DecisionPanel({
   isSubmitted: boolean;
   busy: boolean;
   turnRemainingSeconds: number | null;
+  rationale: string;
+  setRationale: (value: string) => void;
+  predictedProfit: number | null;
+  setPredictedProfit: (value: number | null) => void;
+  predictedProfitDefault: number | null;
   purchaseResearch: (researchType: string) => void;
   submit: () => void;
 }) {
@@ -2091,6 +2657,35 @@ function DecisionPanel({
       </fieldset>
 
       <QuarterForecast state={state} decision={decision} researchSpend={researchSpend} />
+
+      <fieldset className="commitment" disabled={isSubmitted || busy}>
+        <legend>🔮 Prima di inviare: dichiarate la vostra ipotesi</legend>
+        <label>
+          💬 La vostra strategia in una riga
+          <input
+            type="text"
+            maxLength={240}
+            value={rationale}
+            placeholder="Es. puntiamo sui turisti in Centro con prezzo premium"
+            onChange={(event) => setRationale(event.target.value)}
+          />
+        </label>
+        <label>
+          🎯 Profitto previsto
+          <input
+            type="number"
+            step={100}
+            value={predictedProfit ?? predictedProfitDefault ?? 0}
+            onChange={(event) =>
+              setPredictedProfit(Math.round(Number(event.target.value)))
+            }
+          />
+        </label>
+        <small className="commitment-hint">
+          Stima della previsione: {money(predictedProfitDefault ?? 0)}. Confermatela
+          o scrivete la vostra: a fine trimestre la confronterete col risultato reale.
+        </small>
+      </fieldset>
 
       <div className="research-shop">
         <h3>🔎 Ricerche di mercato</h3>
@@ -2246,6 +2841,12 @@ function ResultCard({
   breakdown: ApiState["currentPlayerLatestBreakdown"];
   title: string;
 }) {
+  // Reveal animato: i totali "scorrono" verso il valore a ogni nuovo trimestre.
+  const resetKey = `${result.playerId}-${result.quarter}`;
+  const animatedRevenue = useCountUp(result.revenue, resetKey);
+  const animatedUnits = useCountUp(result.units, resetKey);
+  const animatedProfit = useCountUp(result.profit, resetKey);
+
   return (
     <section className="result-panel">
       <div className="panel-heading">
@@ -2254,15 +2855,15 @@ function ResultCard({
       </div>
       <div className="metric-row">
         <span>Ricavi</span>
-        <strong>{money(result.revenue)}</strong>
+        <strong>{money(animatedRevenue)}</strong>
       </div>
       <div className="metric-row">
         <span>Gelati venduti</span>
-        <strong>{result.units.toLocaleString("it-IT")}</strong>
+        <strong>{Math.round(animatedUnits).toLocaleString("it-IT")}</strong>
       </div>
       <div className="metric-row">
         <span>Profitto</span>
-        <strong>{money(result.profit)}</strong>
+        <strong>{money(animatedProfit)}</strong>
       </div>
       <div className="metric-row">
         <span>Quota di mercato</span>
@@ -2330,9 +2931,124 @@ function ResultCard({
               ) : null}
             </div>
           </div>
+          <ResultInsights breakdown={breakdown} />
         </>
       ) : null}
     </section>
+  );
+}
+
+// Frasi in italiano che traducono i fattori moltiplicativi in linguaggio
+// comprensibile. Soglie scelte per evidenziare solo gli scostamenti rilevanti.
+function factorNarratives(factors: {
+  productFit: number;
+  priceFit: number;
+  traffic: number;
+  adLift: number;
+  crowding: number;
+}): Array<{ tone: "good" | "bad"; text: string }> {
+  const out: Array<{ tone: "good" | "bad"; text: string }> = [];
+  if (factors.productFit >= 1.12)
+    out.push({ tone: "good", text: "Il prodotto era molto apprezzato dal pubblico del quartiere." });
+  else if (factors.productFit && factors.productFit <= 0.92)
+    out.push({ tone: "bad", text: "Il prodotto era poco adatto al pubblico del quartiere." });
+  if (factors.priceFit >= 1.08)
+    out.push({ tone: "good", text: "Il prezzo era ben calibrato per i clienti del quartiere." });
+  else if (factors.priceFit && factors.priceFit <= 0.85)
+    out.push({ tone: "bad", text: "Il prezzo era troppo alto per i clienti di questo quartiere." });
+  if (factors.traffic >= 1.15)
+    out.push({ tone: "good", text: "Quartiere ad alto traffico: molti potenziali clienti." });
+  else if (factors.traffic && factors.traffic <= 0.9)
+    out.push({ tone: "bad", text: "Quartiere con poco traffico in questo trimestre." });
+  if (factors.adLift >= 1.4)
+    out.push({ tone: "good", text: "La pubblicità ha dato una spinta forte alle vendite." });
+  else if (factors.adLift && factors.adLift <= 1.05)
+    out.push({ tone: "bad", text: "La pubblicità ha inciso poco: budget basso o canali poco efficaci." });
+  if (factors.crowding && factors.crowding <= 0.85)
+    out.push({ tone: "bad", text: "Troppi rivali nello stesso quartiere: l'affollamento ha ridotto le vendite." });
+  return out;
+}
+
+function ResultInsights({
+  breakdown,
+}: {
+  breakdown: NonNullable<ApiState["currentPlayerLatestBreakdown"]>;
+}) {
+  const { prediction, bestAlternative: best } = breakdown;
+  const narratives = factorNarratives(breakdown.factors);
+
+  // La "mossa migliore" si mostra solo se batte sensibilmente il risultato reale,
+  // altrimenti diventa rumore: la scelta era già vicina all'ottimo.
+  const meaningful =
+    best && best.deltaProfit > Math.max(150, Math.abs(breakdown.profit) * 0.05);
+
+  const predicted = prediction.predictedProfit;
+  const actual = prediction.actualProfit;
+  const diff = predicted !== null ? actual - predicted : null;
+
+  return (
+    <>
+      {predicted !== null ? (
+        <div className="poe-compare">
+          <h3>🎯 Previsto vs reale</h3>
+          <div className="breakdown-row">
+            <span>Avevi previsto</span>
+            <strong>{money(predicted)}</strong>
+          </div>
+          <div className="breakdown-row">
+            <span>Risultato reale</span>
+            <strong className={actual < 0 ? "danger" : ""}>{money(actual)}</strong>
+          </div>
+          {diff !== null ? (
+            <p className="poe-delta">
+              {Math.abs(diff) < 50
+                ? "Previsione molto vicina al risultato 👏"
+                : diff > 0
+                  ? `Hai fatto ${money(diff)} in più del previsto.`
+                  : `Hai fatto ${money(-diff)} in meno del previsto.`}
+            </p>
+          ) : null}
+          {prediction.rationale ? (
+            <p className="poe-rationale">
+              💬 La vostra strategia: «{prediction.rationale}»
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {narratives.length ? (
+        <div className="result-breakdown narratives">
+          <h3>Perché è andata così</h3>
+          <ul className="narrative-list">
+            {narratives.map((item) => (
+              <li key={item.text} className={item.tone}>
+                {item.tone === "good" ? "✅" : "⚠️"} {item.text}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {best ? (
+        <div className={`best-move${meaningful ? "" : " optimal"}`}>
+          {meaningful ? (
+            <>
+              <h3>💡 La mossa migliore di questo trimestre</h3>
+              <p>
+                Con <strong>{productLabel(best.product, best.product)}</strong> a
+                prezzo <strong>{priceLabel(best.priceTier, best.priceTier)}</strong> in{" "}
+                <strong>{districtLabel(best.district, best.district)}</strong> avresti
+                fatto circa <strong>{money(best.profit)}</strong> di profitto (
+                {money(best.deltaProfit)} in più), tenendo fissi budget e mosse dei
+                rivali.
+              </p>
+            </>
+          ) : (
+            <p>👏 Ottima scelta: era già vicina alla migliore possibile per questo trimestre.</p>
+          )}
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -2343,6 +3059,277 @@ function FactorPill({ label, value }: { label: string; value: number }) {
       <strong>{value ? `×${value.toFixed(2)}` : "n/d"}</strong>
     </span>
   );
+}
+
+// Pannello debrief per il professore: carica su richiesta l'aggregato di fine
+// partita, mostra sintesi di classe + traiettoria e lezioni per squadra, ed
+// esporta in CSV (per la valutazione) e in HTML (report stampabile).
+function DebriefPanel({
+  state,
+  fetchDebrief,
+}: {
+  state: ApiState;
+  fetchDebrief: () => Promise<DebriefData | null>;
+}) {
+  const [data, setData] = useState<DebriefData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [expanded, setExpanded] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const result = await fetchDebrief();
+      if (result) setData(result);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const summary = data?.classSummary;
+
+  return (
+    <section className="debrief-panel">
+      <div className="panel-heading">
+        <p className="eyebrow">Per il professore</p>
+        <h2>📋 Debrief della classe</h2>
+      </div>
+      <p className="muted">
+        Traiettorie, lezioni chiave e sintesi per guidare la discussione finale.
+      </p>
+      <div className="debrief-actions">
+        <button className="primary-button" disabled={loading} onClick={load} type="button">
+          {loading ? "Carico…" : data ? "Aggiorna" : "Apri debrief"}
+        </button>
+        {data ? (
+          <>
+            <button
+              className="ghost-button"
+              onClick={() => downloadDebriefCsv(data)}
+              type="button"
+            >
+              Scarica CSV
+            </button>
+            <button
+              className="ghost-button"
+              onClick={() => downloadDebriefHtml(data)}
+              type="button"
+            >
+              Scarica report
+            </button>
+          </>
+        ) : null}
+      </div>
+
+      {summary ? (
+        <div className="debrief-summary">
+          {summary.winner ? (
+            <p>
+              🏆 In testa: <strong>{summary.winner.emoji} {summary.winner.nickname}</strong>{" "}
+              con {money(summary.winner.finalCash)}
+            </p>
+          ) : null}
+          {summary.bestQuarter ? (
+            <p>
+              ⭐ Miglior trimestre del torneo: {summary.bestQuarter.nickname} al Q
+              {summary.bestQuarter.quarter} ({money(summary.bestQuarter.profit)})
+            </p>
+          ) : null}
+          {summary.mostCommonDistrictKey ? (
+            <p>
+              📍 Quartiere più scelto:{" "}
+              {districtLabel(summary.mostCommonDistrictKey, summary.mostCommonDistrictKey)}
+            </p>
+          ) : null}
+          {summary.teamsNoResearch > 0 ? (
+            <p>
+              🔎 {summary.teamsNoResearch} su {summary.totalTeams} squadre non hanno mai
+              comprato ricerche.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {data?.teams.map((team) => {
+        const isOpen = expanded === team.playerId;
+        return (
+          <div className="debrief-team" key={team.playerId}>
+            <button
+              className="debrief-team-head"
+              type="button"
+              aria-expanded={isOpen}
+              onClick={() => setExpanded(isOpen ? null : team.playerId)}
+            >
+              <TeamBadge color={team.color} emoji={team.emoji} size={22} />
+              <strong>{team.nickname}</strong>
+              <em className={team.finalCash < 0 ? "danger" : ""}>{money(team.finalCash)}</em>
+              <span aria-hidden="true">{isOpen ? "▲" : "▼"}</span>
+            </button>
+            {isOpen ? (
+              <div className="debrief-team-body">
+                {team.lessons.length ? (
+                  <ul className="debrief-lessons">
+                    {team.lessons.map((lesson) => (
+                      <li key={lesson}>{lesson}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="muted">Nessuna lezione automatica per questa squadra.</p>
+                )}
+                <div className="debrief-table">
+                  <div className="debrief-row heading">
+                    <span>Q</span>
+                    <span>Prodotto</span>
+                    <span>Prezzo</span>
+                    <span>Luogo</span>
+                    <span>Profitto</span>
+                    <span>Quota</span>
+                  </div>
+                  {team.quarters.map((quarter) => (
+                    <div className="debrief-row" key={quarter.quarter}>
+                      <span>{quarter.quarter}</span>
+                      <span>{productLabel(quarter.product, quarter.product)}</span>
+                      <span>{priceLabel(quarter.priceTier, quarter.priceTier)}</span>
+                      <span>{districtLabel(quarter.district, quarter.district)}</span>
+                      <span className={(quarter.profit ?? 0) < 0 ? "danger" : ""}>
+                        {quarter.profit === null ? "—" : money(quarter.profit)}
+                      </span>
+                      <span>
+                        {quarter.marketShare === null
+                          ? "—"
+                          : `${Math.round(quarter.marketShare * 100)}%`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+
+      {data ? (
+        <p className="quiet-note">
+          Stato partita: {state.room.status === "complete" ? "conclusa" : `in corso (Q${state.room.currentQuarter})`}.
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function debriefRows(data: DebriefData) {
+  const rows: string[][] = [];
+  for (const team of data.teams) {
+    for (const quarter of team.quarters) {
+      rows.push([
+        team.nickname,
+        String(quarter.quarter),
+        productLabel(quarter.product, quarter.product),
+        priceLabel(quarter.priceTier, quarter.priceTier),
+        districtLabel(quarter.district, quarter.district),
+        String(quarter.googleBudget),
+        String(quarter.metaBudget),
+        String(quarter.influencerBudget),
+        quarter.research.map((type) => researchLabel(type, type)).join(" | "),
+        quarter.revenue === null ? "" : String(Math.round(quarter.revenue)),
+        quarter.profit === null ? "" : String(Math.round(quarter.profit)),
+        quarter.units === null ? "" : String(quarter.units),
+        quarter.marketShare === null ? "" : `${Math.round(quarter.marketShare * 100)}%`,
+        quarter.satisfaction === null ? "" : String(Math.round(quarter.satisfaction)),
+        quarter.autoSubmitted ? "sì" : "no",
+      ]);
+    }
+  }
+  return rows;
+}
+
+const DEBRIEF_COLUMNS = [
+  "Squadra",
+  "Trimestre",
+  "Prodotto",
+  "Prezzo",
+  "Luogo",
+  "Google",
+  "Meta",
+  "Influencer",
+  "Ricerche",
+  "Ricavi",
+  "Profitto",
+  "Gelati",
+  "Quota",
+  "Soddisfazione",
+  "Auto-invio",
+];
+
+function triggerDownload(content: string, filename: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function downloadDebriefCsv(data: DebriefData) {
+  const escape = (value: string) => `"${value.replace(/"/g, '""')}"`;
+  const lines = [DEBRIEF_COLUMNS, ...debriefRows(data)]
+    .map((row) => row.map(escape).join(";"))
+    .join("\r\n");
+  triggerDownload(`﻿${lines}`, `debrief-${data.room.code}.csv`, "text/csv;charset=utf-8");
+}
+
+function downloadDebriefHtml(data: DebriefData) {
+  const esc = (value: string) =>
+    value.replace(/[&<>]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"));
+  const teamsHtml = data.teams
+    .map((team) => {
+      const lessons = team.lessons.length
+        ? `<ul>${team.lessons.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`
+        : "<p><em>Nessuna lezione automatica.</em></p>";
+      const rows = team.quarters
+        .map(
+          (q) =>
+            `<tr><td>${q.quarter}</td><td>${esc(
+              productLabel(q.product, q.product)
+            )}</td><td>${esc(priceLabel(q.priceTier, q.priceTier))}</td><td>${esc(
+              districtLabel(q.district, q.district)
+            )}</td><td>${q.profit === null ? "—" : Math.round(q.profit) + " €"}</td><td>${
+              q.marketShare === null ? "—" : Math.round(q.marketShare * 100) + "%"
+            }</td></tr>`
+        )
+        .join("");
+      return `<section><h2>${esc(team.emoji)} ${esc(team.nickname)} — ${Math.round(
+        team.finalCash
+      ).toLocaleString("it-IT")} €</h2>${lessons}<table><thead><tr><th>Q</th><th>Prodotto</th><th>Prezzo</th><th>Luogo</th><th>Profitto</th><th>Quota</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+    })
+    .join("");
+  const summary = data.classSummary;
+  const summaryHtml = `<ul>${[
+    summary.winner
+      ? `🏆 In testa: ${esc(summary.winner.nickname)} (${Math.round(
+          summary.winner.finalCash
+        ).toLocaleString("it-IT")} €)`
+      : null,
+    summary.bestQuarter
+      ? `⭐ Miglior trimestre: ${esc(summary.bestQuarter.nickname)} al Q${
+          summary.bestQuarter.quarter
+        } (${Math.round(summary.bestQuarter.profit).toLocaleString("it-IT")} €)`
+      : null,
+    summary.teamsNoResearch > 0
+      ? `🔎 ${summary.teamsNoResearch}/${summary.totalTeams} squadre senza ricerche`
+      : null,
+  ]
+    .filter(Boolean)
+    .map((item) => `<li>${item}</li>`)
+    .join("")}</ul>`;
+  const html = `<!DOCTYPE html><html lang="it"><head><meta charset="utf-8"><title>Debrief ${esc(
+    data.room.code
+  )}</title><style>body{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#18202f;max-width:900px;margin:24px auto;padding:0 16px;}h1{border-bottom:3px solid #18202f;padding-bottom:6px;}table{border-collapse:collapse;width:100%;margin:8px 0 20px;}th,td{border:1px solid #d9e2dc;padding:6px 8px;text-align:left;font-size:14px;}th{background:#f3f6f3;}section{break-inside:avoid;}</style></head><body><h1>🍦 Debrief — stanza ${esc(
+    data.room.code
+  )}</h1><h2>Sintesi della classe</h2>${summaryHtml}${teamsHtml}<p style="color:#667085;font-size:12px;">Generato da Ice Cream Empire · VEDA</p></body></html>`;
+  triggerDownload(html, `debrief-${data.room.code}.html`, "text/html;charset=utf-8");
 }
 
 function money(value: number) {
