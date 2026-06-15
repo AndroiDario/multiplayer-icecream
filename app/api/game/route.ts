@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, lt } from "drizzle-orm";
-import { getDb } from "@/db";
+import { ensureGameSchema, getDb } from "@/db";
 import {
   marketSnapshots,
   players,
@@ -108,6 +108,8 @@ function routeError(error: unknown) {
 
 export async function GET(request: Request) {
   try {
+    await ensureGameSchema();
+
     const url = new URL(request.url);
     const roomCode = normalizeCode(url.searchParams.get("roomCode") ?? undefined);
 
@@ -130,6 +132,8 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    await ensureGameSchema();
+
     const payload = await readActionPayload(request);
 
     if (payload.action === "getState") {
