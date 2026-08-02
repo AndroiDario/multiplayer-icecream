@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   firstQuarterOfYear,
   projectQuarter,
+  ROOM_CODE_LENGTH,
   TEAM_COLORS,
   TEAM_EMOJIS,
   type QuarterDecisionInput,
@@ -816,6 +817,11 @@ export default function GameClient() {
     serverNowMs: number;
     receivedAtMs: number;
   } | null>(null);
+  // Lo storico dei risultati arriva solo quando cambia il trimestre (vedi
+  // `includeHistory`): qui conserviamo l'ultima versione ricevuta, cosi' i
+  // grafici restano stabili durante i poll che non lo trasportano.
+  const historyRef = useRef<ApiState["allResults"]>([]);
+  const historyQuarterRef = useRef<number | null>(null);
   const restoredDraftKeyRef = useRef("");
   const skipDraftSaveKeyRef = useRef("");
   const autoSubmitKeyRef = useRef("");
@@ -840,6 +846,12 @@ export default function GameClient() {
     const payload: Record<string, unknown> = { action: "getState", roomCode };
     if (mode === "instructor" && hostToken) payload.hostToken = hostToken;
     if (mode === "player" && playerToken) payload.playerToken = playerToken;
+    // Lo storico serve solo ai grafici e cambia una volta per trimestre:
+    // chiederlo a ogni poll significava rileggere l'intera tabella dei
+    // risultati ogni pochi secondi, per ogni client della classe.
+    if (historyQuarterRef.current !== state?.room.currentQuarter) {
+      payload.includeHistory = true;
+    }
     const response = await fetch("/api/game", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -851,14 +863,18 @@ export default function GameClient() {
       setError(data.error);
       return;
     }
-    setState(data);
+    if (data.allResults) {
+      historyQuarterRef.current = data.room.currentQuarter;
+      historyRef.current = data.allResults;
+    }
+    setState({ ...data, allResults: data.allResults ?? historyRef.current });
     const serverNow = Date.parse(data.room.serverNow);
     if (Number.isFinite(serverNow)) {
       setServerClockBase({ serverNowMs: serverNow, receivedAtMs: Date.now() });
     }
-  }, [hostToken, mode, playerToken, roomCode]);
+  }, [hostToken, mode, playerToken, roomCode, state?.room.currentQuarter]);
 
-  const pollIntervalMs = state?.room.status === "active" ? 5000 : 9000;
+  const pollIntervalMs = state?.room.status === "active" ? 7000 : 15000;
 
   useEffect(() => {
     if (!roomCode) return undefined;
@@ -923,6 +939,12 @@ export default function GameClient() {
         localStorage.setItem("ice-mode", "player");
       }
       if (data.state) {
+        // Le azioni portano sempre lo storico completo: teniamo allineata la
+        // cache usata dal polling, altrimenti i grafici tornerebbero indietro.
+        if (data.state.allResults) {
+          historyRef.current = data.state.allResults;
+          historyQuarterRef.current = data.state.room.currentQuarter;
+        }
         setState(data.state);
         const serverNow = Date.parse(data.state.room.serverNow);
         if (Number.isFinite(serverNow)) {
@@ -1119,6 +1141,8 @@ export default function GameClient() {
     setHostToken("");
     setPlayerToken("");
     setState(null);
+    historyRef.current = [];
+    historyQuarterRef.current = null;
     setError("");
     setShowSplash(true);
   }
@@ -1258,7 +1282,7 @@ export default function GameClient() {
                 <input
                   value={joinCode}
                   onChange={(event) => setJoinCode(event.target.value.toUpperCase())}
-                  maxLength={5}
+                  maxLength={ROOM_CODE_LENGTH}
                 />
               </label>
               <label>
@@ -3273,7 +3297,13 @@ function triggerDownload(content: string, filename: string, mime: string) {
 }
 
 function downloadDebriefCsv(data: DebriefData) {
-  const escape = (value: string) => `"${value.replace(/"/g, '""')}"`;
+  // I nomi squadra sono testo libero e finiscono in un foglio che apre il
+  // professore: un valore che inizia con = + - @ verrebbe interpretato come
+  // formula da Excel e Sheets. L'apostrofo iniziale lo forza a testo.
+  const escape = (value: string) => {
+    const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
   const lines = [DEBRIEF_COLUMNS, ...debriefRows(data)]
     .map((row) => row.map(escape).join(";"))
     .join("\r\n");

@@ -112,6 +112,38 @@ const GAME_SCHEMA_ALTERS = [
   "ALTER TABLE rooms ADD COLUMN turn_duration_seconds integer",
 ];
 
+// Vincoli di unicita' aggiunti dopo il rilascio iniziale. In produzione le
+// tabelle possono gia' contenere duplicati generati dalle race condition che
+// questi indici servono proprio a impedire, quindi ogni CREATE UNIQUE INDEX e'
+// preceduto da un dedup che tiene la riga piu' vecchia (MIN(rowid)): senza,
+// la creazione dell'indice fallirebbe e lo schema non convergerebbe mai.
+const GAME_SCHEMA_CONSTRAINTS = [
+  {
+    name: "decisions_player_quarter_unique",
+    dedupe: `DELETE FROM quarter_decisions WHERE rowid NOT IN (
+      SELECT MIN(rowid) FROM quarter_decisions GROUP BY player_id, quarter
+    )`,
+    create:
+      "CREATE UNIQUE INDEX decisions_player_quarter_unique ON quarter_decisions (player_id, quarter)",
+  },
+  {
+    name: "results_player_quarter_unique",
+    dedupe: `DELETE FROM quarter_results WHERE rowid NOT IN (
+      SELECT MIN(rowid) FROM quarter_results GROUP BY player_id, quarter
+    )`,
+    create:
+      "CREATE UNIQUE INDEX results_player_quarter_unique ON quarter_results (player_id, quarter)",
+  },
+  {
+    name: "research_player_quarter_type_unique",
+    dedupe: `DELETE FROM research_purchases WHERE rowid NOT IN (
+      SELECT MIN(rowid) FROM research_purchases GROUP BY player_id, quarter, type
+    )`,
+    create:
+      "CREATE UNIQUE INDEX research_player_quarter_type_unique ON research_purchases (player_id, quarter, type)",
+  },
+];
+
 let schemaReady: Promise<void> | undefined;
 
 export function getD1() {
@@ -130,6 +162,7 @@ export async function ensureGameSchema() {
   schemaReady ??= d1
     .batch(GAME_SCHEMA_STATEMENTS.map((statement) => d1.prepare(statement)))
     .then(() => runAdditiveMigrations(d1))
+    .then(() => runConstraintMigrations(d1))
     .then(() => undefined)
     .catch((error) => {
       schemaReady = undefined;
@@ -150,6 +183,23 @@ async function runAdditiveMigrations(d1: ReturnType<typeof getD1>) {
         throw error;
       }
     }
+  }
+}
+
+async function runConstraintMigrations(d1: ReturnType<typeof getD1>) {
+  const existing = await d1
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+    .all<{ name: string }>();
+  const present = new Set(existing.results?.map((row) => row.name) ?? []);
+
+  for (const constraint of GAME_SCHEMA_CONSTRAINTS) {
+    // Il dedup e' una scansione completa con GROUP BY: va eseguito solo la
+    // prima volta, non a ogni cold start dell'isolate. Una volta creato,
+    // l'indice stesso impedisce che si riformino duplicati.
+    if (present.has(constraint.name)) continue;
+
+    await d1.prepare(constraint.dedupe).run();
+    await d1.prepare(constraint.create).run();
   }
 }
 

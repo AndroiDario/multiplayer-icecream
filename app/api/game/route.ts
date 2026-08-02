@@ -49,6 +49,7 @@ type ActionPayload = {
   emoji?: string;
   researchType?: string;
   autoSubmit?: boolean;
+  includeHistory?: boolean;
   decision?: Partial<QuarterDecisionInput>;
   rationale?: string;
   predictedProfit?: number;
@@ -74,18 +75,89 @@ const SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
 };
 
-let lastCleanupAt = 0;
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+// Attenzione: una classe intera esce da un solo IP (NAT scolastico). Con 11
+// client in polling sono gia' ~130 richieste/minuto perfettamente legittime
+// dallo stesso indirizzo. Le soglie stanno molto sopra quel valore: bloccare
+// una lezione in corso costerebbe piu' di un abuso rallentato.
+const RATE_LIMITS = {
+  read: 360,
+  write: 60,
+  join: 20,
+};
+const RATE_BUCKET_LIMIT = 5000;
 
-function json(data: unknown, status = 200) {
-  return Response.json(data, { headers: SECURITY_HEADERS, status });
+let lastCleanupAt = 0;
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function json(data: unknown, status = 200, extraHeaders?: Record<string, string>) {
+  return Response.json(data, {
+    headers: { ...SECURITY_HEADERS, ...extraHeaders },
+    status,
+  });
+}
+
+function rateScopeFor(action?: string): keyof typeof RATE_LIMITS {
+  if (action === "getState" || action === "getDebrief") return "read";
+  if (action === "joinRoom") return "join";
+  return "write";
+}
+
+// Rate limiting in memoria dell'isolate. Non c'e' un binding Rate Limiting
+// disponibile (wrangler.json e' generato da vinext) e contare su D1
+// significherebbe pagare una scrittura per richiesta, peggiorando proprio cio'
+// che vogliamo difendere. E' best-effort — vive per isolate e si azzera
+// all'eviction — ma ferma il caso realistico dello script che martella un
+// singolo colo, a costo e latenza zero.
+function enforceRateLimit(request: Request, scope: keyof typeof RATE_LIMITS) {
+  const nowMs = Date.now();
+  const key = `${scope}:${clientIp(request)}`;
+  const bucket = rateBuckets.get(key);
+
+  if (!bucket || bucket.resetAt <= nowMs) {
+    if (rateBuckets.size >= RATE_BUCKET_LIMIT) pruneRateBuckets(nowMs);
+    rateBuckets.set(key, { count: 1, resetAt: nowMs + RATE_LIMIT_WINDOW_MS });
+    return null;
+  }
+
+  bucket.count += 1;
+  if (bucket.count <= RATE_LIMITS[scope]) return null;
+
+  const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+  return json(
+    { error: "Troppe richieste da questa connessione. Riprova tra poco." },
+    429,
+    { "Retry-After": String(retryAfter) }
+  );
+}
+
+function pruneRateBuckets(nowMs: number) {
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt <= nowMs) rateBuckets.delete(key);
+  }
+
+  // Se la finestra corrente e' comunque piena (attacco distribuito) svuotiamo
+  // tutto: perdere i conteggi e' preferibile a far crescere la mappa senza fine.
+  if (rateBuckets.size >= RATE_BUCKET_LIMIT) rateBuckets.clear();
 }
 
 function normalizeCode(code?: string) {
   return (code ?? "").trim().toUpperCase();
 }
 
+// Caratteri di controllo, zero-width e override bidirezionali: senza questo
+// filtro un nome squadra con un RTL-override scompagina il tabellone che il
+// docente proietta in aula, e i caratteri invisibili rendono due squadre
+// indistinguibili nella lista.
+const INVISIBLE_CHARS =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+
 function cleanName(name?: string, fallback = "Instructor") {
-  const cleaned = (name ?? "").trim().replace(/\s+/g, " ").slice(0, 28);
+  const cleaned = (name ?? "")
+    .replace(INVISIBLE_CHARS, "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 28);
   return cleaned || fallback;
 }
 
@@ -93,31 +165,51 @@ function id(prefix: string) {
   return `${prefix}_${crypto.randomUUID()}`;
 }
 
+// Seed del mercato: CSPRNG su 32 bit (~4,3 miliardi di valori) invece dei
+// 900k di `Math.random()`, che erano enumerabili in meno di un secondo.
+// Restare nell'ordine di 2^32 e non salire a 2^53 e' deliberato: `noise()` in
+// lib/game.ts calcola `Math.sin(seed * 12.9898 + ...)` e con seed enormi la
+// precisione in virgola mobile degraderebbe la qualita' del rumore.
 function seed() {
-  return Math.floor(Math.random() * 900000) + 100000;
+  return crypto.getRandomValues(new Uint32Array(1))[0];
 }
 
-function routeError(error: unknown) {
-  const message = error instanceof Error ? error.message : "Unexpected error";
-  const detail =
-    error instanceof Error && error.cause instanceof Error
-      ? error.cause.message
-      : "";
-  const combined = `${message}\n${detail}`;
-
-  if (
-    combined.includes("no such table") ||
-    combined.includes('from "rooms"') ||
-    combined.includes("SQLITE_ERROR")
+// Errore atteso, con un messaggio pensato per essere letto da un docente o da
+// una squadra. Tutto cio' che NON e' un GameError e' un bug: al client va un
+// messaggio generico, i dettagli finiscono nei log (vedi `failure`).
+class GameError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
   ) {
-    return "Il database del gioco non è ancora pronto. Riprova tra qualche secondo.";
+    super(message);
+    this.name = "GameError";
   }
+}
 
-  return message;
+// Risposta di errore per le eccezioni inattese: nessun dettaglio interno al
+// client (i messaggi grezzi di D1/drizzle citavano nomi di tabella e la
+// configurazione del binding), traccia completa nei log del Worker, e un
+// requestId breve che il docente puo' riportare in una segnalazione.
+function failure(error: unknown, context: string) {
+  const requestId = crypto.randomUUID().slice(0, 8);
+  console.error(`[${requestId}] ${context}`, error);
+
+  return json(
+    {
+      error:
+        "Si è verificato un errore imprevisto. Riprova tra qualche secondo; se il problema persiste segnala questo codice.",
+      requestId,
+    },
+    500
+  );
 }
 
 export async function GET(request: Request) {
   try {
+    const limited = enforceRateLimit(request, "read");
+    if (limited) return limited;
+
     await ensureGameSchema();
 
     const url = new URL(request.url);
@@ -136,19 +228,34 @@ export async function GET(request: Request) {
 
     return json(await getRoomState(roomCode));
   } catch (error) {
-    return json({ error: routeError(error) }, 500);
+    if (error instanceof GameError) {
+      return json({ error: error.message }, error.status);
+    }
+
+    return failure(error, "GET /api/game");
   }
 }
 
 export async function POST(request: Request) {
-  try {
-    await ensureGameSchema();
+  let action = "unknown";
 
+  try {
     const payload = await readActionPayload(request);
+    action = payload.action ?? "unknown";
+
+    const limited = enforceRateLimit(request, rateScopeFor(payload.action));
+    if (limited) return limited;
+
+    await ensureGameSchema();
 
     if (payload.action === "getState") {
       return json(
-        await getRoomState(payload.roomCode, payload.playerToken, payload.hostToken)
+        await getRoomState(
+          payload.roomCode,
+          payload.playerToken,
+          payload.hostToken,
+          payload.includeHistory
+        )
       );
     }
 
@@ -189,7 +296,7 @@ export async function POST(request: Request) {
           payload.roomCode,
           payload.playerToken,
           payload.decision ?? {},
-          Boolean(payload.autoSubmit),
+          payload.autoSubmit,
           payload.rationale,
           payload.predictedProfit
         )
@@ -206,11 +313,11 @@ export async function POST(request: Request) {
 
     return json({ error: "Azione non riconosciuta." }, 400);
   } catch (error) {
-    if (error instanceof PayloadError) {
+    if (error instanceof GameError) {
       return json({ error: error.message }, error.status);
     }
 
-    return json({ error: routeError(error) }, 500);
+    return failure(error, `POST /api/game (${action})`);
   }
 }
 
@@ -237,42 +344,84 @@ function methodNotAllowed() {
   return json({ error: "Metodo non consentito." }, 405);
 }
 
-class PayloadError extends Error {
-  constructor(
-    message: string,
-    readonly status: number
-  ) {
-    super(message);
-  }
-}
-
 async function readActionPayload(request: Request): Promise<ActionPayload> {
   const contentLength = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
-    throw new PayloadError("La richiesta e troppo grande.", 413);
+    throw new GameError("La richiesta e troppo grande.", 413);
   }
 
   const text = await request.text();
   if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) {
-    throw new PayloadError("La richiesta e troppo grande.", 413);
+    throw new GameError("La richiesta e troppo grande.", 413);
   }
 
   if (!text.trim()) {
-    throw new PayloadError("Richiesta JSON mancante.", 400);
+    throw new GameError("Richiesta JSON mancante.", 400);
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new PayloadError("JSON non valido.", 400);
+    throw new GameError("JSON non valido.", 400);
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new PayloadError("Richiesta non valida.", 400);
+    throw new GameError("Richiesta non valida.", 400);
   }
 
-  return parsed as ActionPayload;
+  return normalizePayload(parsed as Record<string, unknown>);
+}
+
+// Il payload arrivava dal client con un semplice `as ActionPayload`: un cast,
+// non un controllo. Un `roomCode` non-stringa finiva in `normalizeCode` e
+// generava un 500 al posto di un 400. Qui i tipi vengono verificati davvero,
+// senza aggiungere dipendenze: la validazione di gioco vera e propria
+// (`validateDecision`, whitelist di colori/emoji/modalita') resta in lib/game.ts.
+function normalizePayload(raw: Record<string, unknown>): ActionPayload {
+  const decision = raw.decision;
+
+  return {
+    action: asString(raw.action, 40),
+    roomCode: asString(raw.roomCode, 32),
+    hostToken: asString(raw.hostToken, 80),
+    playerToken: asString(raw.playerToken, 80),
+    instructorName: asString(raw.instructorName, 120),
+    mode: asString(raw.mode, 40),
+    nickname: asString(raw.nickname, 120),
+    color: asString(raw.color, 40),
+    emoji: asString(raw.emoji, 16),
+    researchType: asString(raw.researchType, 40),
+    autoSubmit: raw.autoSubmit === true,
+    includeHistory: raw.includeHistory === true,
+    rationale: asString(raw.rationale, 1000),
+    predictedProfit: asFiniteNumber(raw.predictedProfit),
+    decision:
+      decision && typeof decision === "object" && !Array.isArray(decision)
+        ? normalizeDecisionInput(decision as Record<string, unknown>)
+        : undefined,
+  };
+}
+
+function normalizeDecisionInput(raw: Record<string, unknown>) {
+  return {
+    product: asString(raw.product, 40),
+    priceTier: asString(raw.priceTier, 40),
+    district: asString(raw.district, 40),
+    googleBudget: asFiniteNumber(raw.googleBudget),
+    metaBudget: asFiniteNumber(raw.metaBudget),
+    influencerBudget: asFiniteNumber(raw.influencerBudget),
+  } as Partial<QuarterDecisionInput>;
+}
+
+function asString(value: unknown, maxLength: number) {
+  if (typeof value !== "string") return undefined;
+  return value.slice(0, maxLength);
+}
+
+function asFiniteNumber(value: unknown) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return value;
 }
 
 async function enforceRoomCreationLimit(request: Request) {
@@ -319,22 +468,39 @@ async function enforceRoomCreationLimit(request: Request) {
       .set(values)
       .where(eq(roomCreationLimits.ipHash, ipHash));
   } else {
-    await db.insert(roomCreationLimits).values(values);
+    try {
+      await db.insert(roomCreationLimits).values(values);
+    } catch (error) {
+      // Due creazioni simultanee dalla stessa rete alla primissima stanza:
+      // entrambe non trovano la riga e provano a inserirla. Perdere un
+      // conteggio e' irrilevante, dare un 500 al professore no.
+      if (!isUniqueViolation(error)) throw error;
+      await db
+        .update(roomCreationLimits)
+        .set(values)
+        .where(eq(roomCreationLimits.ipHash, ipHash));
+    }
   }
 
   return {};
 }
 
-async function clientHash(request: Request) {
+function clientIp(request: Request) {
   const forwardedFor = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  const ip =
+  // `cf-connecting-ip` e' impostato da Cloudflare e non e' spoofabile: gli
+  // altri header valgono solo come fallback in sviluppo locale.
+  return (
     request.headers.get("cf-connecting-ip") ??
     forwardedFor ??
     request.headers.get("x-real-ip") ??
-    "unknown";
+    "unknown"
+  );
+}
+
+async function clientHash(request: Request) {
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(ip)
+    new TextEncoder().encode(clientIp(request))
   );
   return [...new Uint8Array(digest)]
     .map((byte) => byte.toString(16).padStart(2, "0"))
@@ -348,6 +514,19 @@ async function cleanupExpiredRooms() {
 
   const cutoff = new Date(nowMs - ROOM_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const db = getDb();
+
+  // I contatori di rate limit non venivano mai cancellati e la tabella cresceva
+  // senza limite: le finestre sono orarie e giornaliere, oltre due giorni le
+  // righe sono solo zavorra.
+  await db
+    .delete(roomCreationLimits)
+    .where(
+      lt(
+        roomCreationLimits.updatedAt,
+        new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString()
+      )
+    );
+
   const expiredRooms = await db
     .select({ id: rooms.id })
     .from(rooms)
@@ -367,23 +546,32 @@ async function cleanupExpiredRooms() {
   await db.delete(rooms).where(inArray(rooms.id, roomIds));
 }
 
+// Codice libero, indipendente dal seed. Se dopo 5 tentativi tutti i codici
+// estratti risultano occupati preferiamo fallire in modo esplicito piuttosto
+// che inserire comunque violando `rooms_code_unique` (che darebbe un 500).
+async function reserveRoomCode(db: ReturnType<typeof getDb>) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidate = makeRoomCode();
+    const [existing] = await db
+      .select({ id: rooms.id })
+      .from(rooms)
+      .where(eq(rooms.code, candidate))
+      .limit(1);
+
+    if (!existing) return candidate;
+  }
+
+  throw new GameError(
+    "Non riesco a generare un codice stanza libero. Riprova tra qualche secondo.",
+    503
+  );
+}
+
 async function createRoom(instructorName?: string, mode?: string) {
   const db = getDb();
   const roomMode = normalizeMode(mode);
-  let roomSeed = seed();
-  let code = makeRoomCode(roomSeed);
-
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const existing = await db
-      .select({ id: rooms.id })
-      .from(rooms)
-      .where(eq(rooms.code, code))
-      .limit(1);
-
-    if (!existing[0]) break;
-    roomSeed = seed();
-    code = makeRoomCode(roomSeed + attempt);
-  }
+  const roomSeed = seed();
+  const code = await reserveRoomCode(db);
 
   const roomId = id("room");
   const hostToken = id("host");
@@ -401,7 +589,7 @@ async function createRoom(instructorName?: string, mode?: string) {
   return {
     roomCode: code,
     hostToken,
-    state: await getRoomState(code, undefined, hostToken),
+    state: await getRoomState(code, undefined, hostToken, true),
   };
 }
 
@@ -427,9 +615,10 @@ async function joinRoom(
   }
 
   const playerToken = id("player");
+  const playerId = id("p");
 
   await db.insert(players).values({
-    id: id("p"),
+    id: playerId,
     roomId: room.id,
     nickname: cleanName(nickname, "Player"),
     token: playerToken,
@@ -437,11 +626,51 @@ async function joinRoom(
     emoji: normalizeTeamEmoji(emoji),
   });
 
+  // Il conteggio qui sopra e' un check-then-insert: con richieste parallele si
+  // superavano le 10 squadre. Ricontiamo dopo l'inserimento e, se siamo finiti
+  // oltre il limite, ritiriamo la nostra riga invece di lasciare la stanza in
+  // uno stato che il resto del codice non si aspetta.
+  const after = await db
+    .select({ id: players.id })
+    .from(players)
+    .where(eq(players.roomId, room.id))
+    .orderBy(players.joinedAt);
+
+  if (after.length > MAX_PLAYERS && after.slice(MAX_PLAYERS).some((row) => row.id === playerId)) {
+    await db.delete(players).where(eq(players.id, playerId));
+    return { error: "Questa stanza ha già 10 squadre." };
+  }
+
   return {
     roomCode: room.code,
     playerToken,
-    state: await getRoomState(room.code, playerToken),
+    state: await getRoomState(room.code, playerToken, undefined, true),
   };
+}
+
+// Finestra del trimestre. Vive qui e non dentro `getRoomState` perche' la usano
+// anche i controlli di scadenza lato server: se le due logiche divergessero, il
+// client mostrerebbe un timer diverso da quello che il server fa rispettare.
+function turnWindow(room: RoomRow) {
+  const turnDurationSeconds = room.turnDurationSeconds ?? TURN_DURATION_SECONDS;
+  const turnStartedAt = room.status === "active" ? room.updatedAt : null;
+  const turnEndsAt = turnStartedAt
+    ? new Date(new Date(turnStartedAt).getTime() + turnDurationSeconds * 1000).toISOString()
+    : null;
+
+  return { turnDurationSeconds, turnStartedAt, turnEndsAt };
+}
+
+// Il timer viveva solo nel browser: chi disattivava l'auto-invio continuava a
+// decidere finche' il professore non avanzava. I 15 secondi di tolleranza
+// coprono latenza e clock skew, cosi' una squadra con la connessione lenta non
+// perde l'invio.
+const TURN_GRACE_MS = 15 * 1000;
+
+function turnExpired(room: RoomRow) {
+  const { turnEndsAt } = turnWindow(room);
+  if (!turnEndsAt) return false;
+  return Date.now() > new Date(turnEndsAt).getTime() + TURN_GRACE_MS;
 }
 
 async function purchaseResearch(
@@ -459,6 +688,10 @@ async function purchaseResearch(
     return { error: "Le ricerche si comprano solo durante un trimestre attivo." };
   }
 
+  if (turnExpired(room)) {
+    return { error: TURN_EXPIRED_MESSAGE };
+  }
+
   if (cost === null || !researchOptions.some((item) => item.key === researchType)) {
     return { error: "Scegli una ricerca valida." };
   }
@@ -470,7 +703,7 @@ async function purchaseResearch(
 
   const purchases = await researchForPlayer(room.id, player.id, quarter);
   if (purchases.some((purchase) => purchase.type === researchType)) {
-    return { state: await getRoomState(room.code, playerToken) };
+    return { state: await getRoomState(room.code, playerToken, undefined, true) };
   }
 
   const spent = purchases.reduce((sum, purchase) => sum + purchase.cost, 0);
@@ -479,16 +712,31 @@ async function purchaseResearch(
     return { error: "La spesa in ricerche supera la cassa disponibile." };
   }
 
-  await db.insert(researchPurchases).values({
-    id: id("research"),
-    roomId: room.id,
-    playerId: player.id,
-    quarter,
-    type: researchType!,
-    cost,
-  });
+  try {
+    await db.insert(researchPurchases).values({
+      id: id("research"),
+      roomId: room.id,
+      playerId: player.id,
+      quarter,
+      type: researchType!,
+      cost,
+    });
+  } catch (error) {
+    // Acquisto identico gia' registrato da una richiesta parallela: l'indice
+    // unique ha fatto il suo lavoro, per la squadra il risultato e' lo stesso.
+    if (!isUniqueViolation(error)) throw error;
+  }
 
-  return { state: await getRoomState(room.code, playerToken) };
+  return { state: await getRoomState(room.code, playerToken, undefined, true) };
+}
+
+const TURN_EXPIRED_MESSAGE =
+  "Il tempo per questo trimestre è scaduto: attendi che il professore avanzi.";
+
+function isUniqueViolation(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message : "";
+  return /UNIQUE constraint failed/i.test(`${message} ${cause}`);
 }
 
 async function submitDecision(
@@ -505,6 +753,10 @@ async function submitDecision(
 
   if (room.status !== "active" || quarter < 1 || quarter > TOTAL_QUARTERS) {
     return { error: "Le scelte si inviano solo durante un trimestre attivo." };
+  }
+
+  if (turnExpired(room)) {
+    return { error: TURN_EXPIRED_MESSAGE };
   }
 
   const existing = await decisionForPlayer(room.id, player.id, quarter);
@@ -524,18 +776,32 @@ async function submitDecision(
     return { error: validated.error };
   }
 
-  await insertDecision(
-    room.id,
-    player.id,
-    quarter,
-    validated.decision,
-    researchSpend,
-    autoSubmit,
-    cleanRationale(rationale),
-    cleanPredictedProfit(predictedProfit)
-  );
+  try {
+    await insertDecision(
+      room.id,
+      player.id,
+      quarter,
+      validated.decision,
+      researchSpend,
+      // Il flag del client non fa piu' fede: una squadra poteva dichiarare
+      // `false` e nascondere al professore di aver lasciato scadere il timer,
+      // dato che il dato finisce nel debrief e nell'export CSV.
+      autoSubmit || arrivedAfterDeadline(room),
+      cleanRationale(rationale),
+      cleanPredictedProfit(predictedProfit)
+    );
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error;
+    return { error: "Questa squadra ha già inviato le scelte per il trimestre." };
+  }
 
-  return { state: await getRoomState(room.code, playerToken) };
+  return { state: await getRoomState(room.code, playerToken, undefined, true) };
+}
+
+function arrivedAfterDeadline(room: RoomRow) {
+  const { turnEndsAt } = turnWindow(room);
+  if (!turnEndsAt) return false;
+  return Date.now() > new Date(turnEndsAt).getTime();
 }
 
 // Strategia dichiarata dalla squadra prima dell'invio (predict-observe-explain):
@@ -561,7 +827,7 @@ async function advanceQuarter(roomCode?: string, hostToken?: string) {
   }
 
   if (room.status === "complete") {
-    return { state: await getRoomState(room.code, undefined, hostToken) };
+    return { state: await getRoomState(room.code, undefined, hostToken, true) };
   }
 
   if (room.status === "lobby") {
@@ -571,16 +837,45 @@ async function advanceQuarter(roomCode?: string, hostToken?: string) {
     }
 
     await ensureMarketSnapshot(room, 1);
+    // Il vincolo su `status` evita che un secondo click faccia ripartire da
+    // capo il timer del primo trimestre.
     await db
       .update(rooms)
       .set({ status: "active", currentQuarter: 1, updatedAt: now() })
-      .where(eq(rooms.id, room.id));
-    return { state: await getRoomState(room.code, undefined, hostToken) };
+      .where(and(eq(rooms.id, room.id), eq(rooms.status, "lobby")));
+
+    return { state: await getRoomState(room.code, undefined, hostToken, true) };
   }
 
   const quarter = room.currentQuarter;
   if (quarter < 1 || quarter > TOTAL_QUARTERS) {
     return { error: "Questa stanza non è in un trimestre attivo." };
+  }
+
+  const nextQuarter = quarter + 1;
+  const status = nextQuarter > TOTAL_QUARTERS ? "complete" : "active";
+
+  // Lock ottimistico: solo la richiesta che riesce a spostare la stanza fuori
+  // dal trimestre `quarter` lo chiude davvero. Prima era un check-then-compute
+  // e due click ravvicinati del professore eseguivano `computeQuarter` due
+  // volte, duplicando risultati e cassa di ogni squadra.
+  const claimed = await db
+    .update(rooms)
+    .set({
+      status,
+      currentQuarter: status === "complete" ? TOTAL_QUARTERS : nextQuarter,
+      updatedAt: now(),
+    })
+    .where(
+      and(
+        eq(rooms.id, room.id),
+        eq(rooms.status, "active"),
+        eq(rooms.currentQuarter, quarter)
+      )
+    );
+
+  if (!changedRow(claimed)) {
+    return { state: await getRoomState(room.code, undefined, hostToken, true) };
   }
 
   const existingResults = await db
@@ -593,23 +888,19 @@ async function advanceQuarter(roomCode?: string, hostToken?: string) {
     await computeQuarter(room, quarter);
   }
 
-  const nextQuarter = quarter + 1;
-  const status = nextQuarter > TOTAL_QUARTERS ? "complete" : "active";
-
   if (status === "active") {
     await ensureMarketSnapshot(room, nextQuarter);
   }
 
-  await db
-    .update(rooms)
-    .set({
-      status,
-      currentQuarter: status === "complete" ? TOTAL_QUARTERS : nextQuarter,
-      updatedAt: now(),
-    })
-    .where(eq(rooms.id, room.id));
+  return { state: await getRoomState(room.code, undefined, hostToken, true) };
+}
 
-  return { state: await getRoomState(room.code, undefined, hostToken) };
+// D1 restituisce `meta.changes` sulle scritture. Se il campo mancasse (driver
+// diverso o mock) preferiamo lasciar passare l'operazione: il vincolo unique su
+// quarter_results resta come seconda linea di difesa.
+function changedRow(result: unknown) {
+  const changes = (result as { meta?: { changes?: number } } | undefined)?.meta?.changes;
+  return typeof changes === "number" ? changes > 0 : true;
 }
 
 async function computeQuarter(room: RoomRow, quarter: number) {
@@ -628,7 +919,13 @@ async function computeQuarter(room: RoomRow, quarter: number) {
       if (lockedDistrict) {
         fallback.district = lockedDistrict;
       }
-      await insertDecision(room.id, player.id, quarter, fallback, 0, true);
+      try {
+        await insertDecision(room.id, player.id, quarter, fallback, 0, true);
+      } catch (error) {
+        // La squadra ha inviato le sue scelte proprio mentre calcolavamo il
+        // fallback: la sua decisione vera vince, qui non c'e' niente da fare.
+        if (!isUniqueViolation(error)) throw error;
+      }
     }
   }
 
@@ -638,8 +935,14 @@ async function computeQuarter(room: RoomRow, quarter: number) {
     .where(and(eq(quarterDecisions.roomId, room.id), eq(quarterDecisions.quarter, quarter)));
   const decisionInputs = decisions.map(toDecisionInput);
   const market = await ensureMarketSnapshot(room, quarter);
-  const evaluated = decisions.map((decision) => {
-    const player = roomPlayers.find((item) => item.id === decision.playerId)!;
+  const playerById = new Map(roomPlayers.map((item) => [item.id, item]));
+  // Una decisione orfana (riga `players` sparita per una pulizia parziale)
+  // faceva esplodere l'intera chiusura del trimestre con un TypeError, e la
+  // stanza restava bloccata per tutta la classe: meglio saltare quella squadra.
+  const evaluated = decisions.flatMap((decision) => {
+    const player = playerById.get(decision.playerId);
+    if (!player) return [];
+
     const result = evaluateQuarter(
       player,
       toDecisionInput(decision),
@@ -647,16 +950,19 @@ async function computeQuarter(room: RoomRow, quarter: number) {
       decisionInputs,
       decision.researchSpend
     );
-    return {
-      decision,
-      result: {
-        ...result,
-        drivers: {
-          ...result.drivers,
-          autoSubmitted: decision.autoSubmitted,
+    return [
+      {
+        decision,
+        player,
+        result: {
+          ...result,
+          drivers: {
+            ...result.drivers,
+            autoSubmitted: decision.autoSubmitted,
+          },
         },
       },
-    };
+    ];
   });
   const totalUnits = evaluated.reduce((sum, item) => sum + item.result.units, 0) || 1;
 
@@ -676,14 +982,13 @@ async function computeQuarter(room: RoomRow, quarter: number) {
       data: JSON.stringify(item.result.drivers),
     });
 
-    const player = roomPlayers.find((row) => row.id === item.decision.playerId)!;
     await db
       .update(players)
       .set({
-        cumulativeRevenue: player.cumulativeRevenue + item.result.revenue,
-        cumulativeProfit: player.cumulativeProfit + item.result.profit,
+        cumulativeRevenue: item.player.cumulativeRevenue + item.result.revenue,
+        cumulativeProfit: item.player.cumulativeProfit + item.result.profit,
         cumulativeSatisfaction:
-          player.cumulativeSatisfaction + item.result.satisfaction,
+          item.player.cumulativeSatisfaction + item.result.satisfaction,
       })
       .where(eq(players.id, item.decision.playerId));
   }
@@ -692,7 +997,8 @@ async function computeQuarter(room: RoomRow, quarter: number) {
 async function getRoomState(
   roomCode?: string,
   playerToken?: string,
-  hostToken?: string
+  hostToken?: string,
+  includeHistory = false
 ) {
   const db = getDb();
   const room = await requireRoom(roomCode);
@@ -727,11 +1033,18 @@ async function getRoomState(
       )
     )
     .orderBy(desc(quarterResults.revenue));
-  const allResults = await db
-    .select()
-    .from(quarterResults)
-    .where(eq(quarterResults.roomId, room.id))
-    .orderBy(desc(quarterResults.quarter), desc(quarterResults.revenue));
+  // Lo storico completo (fino a 10 squadre × 12 trimestri, ognuno con un blob
+  // JSON) veniva riletto a ogni poll, cioe' ogni pochi secondi per ogni client,
+  // anche quando non era cambiato nulla. Ora lo chiede il client solo quando il
+  // trimestre cambia; il `limit` e' una rete di sicurezza.
+  const allResults = includeHistory
+    ? await db
+        .select()
+        .from(quarterResults)
+        .where(eq(quarterResults.roomId, room.id))
+        .orderBy(desc(quarterResults.quarter), desc(quarterResults.revenue))
+        .limit(MAX_PLAYERS * TOTAL_QUARTERS)
+    : null;
   const latestResultQuarter = latestResults[0]?.quarter ?? null;
   const latestDecisions = latestResultQuarter
     ? await db
@@ -761,11 +1074,7 @@ async function getRoomState(
     : null;
   const purchasedTypes = playerResearch.map((purchase) => purchase.type);
   const roomMode = normalizeMode(room.mode);
-  const turnDurationSeconds = room.turnDurationSeconds ?? TURN_DURATION_SECONDS;
-  const turnStartedAt = room.status === "active" ? room.updatedAt : null;
-  const turnEndsAt = turnStartedAt
-    ? new Date(new Date(turnStartedAt).getTime() + turnDurationSeconds * 1000).toISOString()
-    : null;
+  const { turnDurationSeconds, turnStartedAt, turnEndsAt } = turnWindow(room);
 
   const currentPlayerLatestBreakdown =
     currentPlayerLatestResult && player && latestResultQuarter
@@ -843,7 +1152,10 @@ async function getRoomState(
       .map((result) => publicResultView(result, roomPlayers))
       .sort((a, b) => b.units - a.units),
     currentPlayerLatestBreakdown,
-    allResults: allResults.map(resultView),
+    // `null` significa "storico non richiesto in questo poll": il client
+    // conserva quello che ha gia'. Un array vuoto significa davvero "nessun
+    // risultato", e i due casi non vanno confusi.
+    allResults: allResults ? allResults.map(resultView) : null,
     options: {
       products,
       priceTiers,
@@ -1063,7 +1375,7 @@ async function requireRoom(roomCode?: string) {
   const code = normalizeCode(roomCode);
 
   if (!code) {
-    throw new Error("Serve il codice della stanza.");
+    throw new GameError("Serve il codice della stanza.", 400);
   }
 
   const [room] = await db
@@ -1073,7 +1385,7 @@ async function requireRoom(roomCode?: string) {
     .limit(1);
 
   if (!room) {
-    throw new Error("Stanza non trovata.");
+    throw new GameError("Stanza non trovata.", 404);
   }
 
   return room;
@@ -1083,7 +1395,7 @@ async function requirePlayer(roomId: string, token?: string) {
   const player = await optionalPlayer(roomId, token);
 
   if (!player) {
-    throw new Error("Identificativo della squadra non valido.");
+    throw new GameError("Identificativo della squadra non valido.", 401);
   }
 
   return player;
@@ -1163,12 +1475,22 @@ async function ensureMarketSnapshot(room: RoomRow, quarter: number) {
   }
 
   const snapshot = buildMarketSnapshot(room.seed, quarter);
-  await db.insert(marketSnapshots).values({
-    id: snapshotId,
-    roomId: room.id,
-    quarter,
-    data: JSON.stringify(snapshot),
-  });
+
+  try {
+    await db.insert(marketSnapshots).values({
+      id: snapshotId,
+      roomId: room.id,
+      quarter,
+      data: JSON.stringify(snapshot),
+    });
+  } catch (error) {
+    // Al cambio di trimestre *tutti* i client della stanza chiamano questa
+    // funzione nello stesso istante e prima il perdente della corsa riceveva un
+    // 500 proprio nel momento di carico massimo. Lo snapshot e' deterministico
+    // da seed + trimestre, quindi quello inserito dal vincitore e' identico a
+    // questo: basta ignorare il conflitto.
+    if (!isUniqueViolation(error)) throw error;
+  }
 
   return snapshot;
 }

@@ -680,11 +680,20 @@ export function publicResearchData(
   };
 }
 
-export function makeRoomCode(seed: number) {
+export const ROOM_CODE_LENGTH = 6;
+
+// Il codice stanza NON deve avere alcuna relazione con `rooms.seed`: il seed
+// governa l'intero mercato dei 12 trimestri e questo file gira anche sul
+// client, quindi chiunque conosca il codice potrebbe altrimenti ricostruire
+// traffico e canali di tutta la partita e aggirare le ricerche a pagamento.
+// Generazione da CSPRNG: l'alfabeto ha 32 caratteri e 256 e' un suo multiplo,
+// quindi `byte % 32` e' gia' uniforme senza rejection sampling.
+export function makeRoomCode() {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(ROOM_CODE_LENGTH));
   let code = "";
-  for (let i = 0; i < 5; i += 1) {
-    code += alphabet[pick(seed + i * 97, i + 1, alphabet.length)];
+  for (let i = 0; i < ROOM_CODE_LENGTH; i += 1) {
+    code += alphabet[bytes[i] % alphabet.length];
   }
   return code;
 }

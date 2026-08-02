@@ -1,5 +1,12 @@
 import { sql } from "drizzle-orm";
-import { index, integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import {
+  index,
+  integer,
+  real,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
 
 export const rooms = sqliteTable(
   "rooms",
@@ -84,6 +91,13 @@ export const researchPurchases = sqliteTable(
       table.playerId,
       table.quarter
     ),
+    // Due acquisti in parallelo leggevano entrambi `spent = 0` e superavano la
+    // cassa: il vincolo rende l'operazione idempotente a livello di DB.
+    playerQuarterTypeUnique: uniqueIndex("research_player_quarter_type_unique").on(
+      table.playerId,
+      table.quarter,
+      table.type
+    ),
   })
 );
 
@@ -121,6 +135,13 @@ export const quarterDecisions = sqliteTable(
       table.playerId,
       table.quarter
     ),
+    // Una squadra ha una sola decisione per trimestre. Senza questo vincolo due
+    // richieste parallele inserivano due righe e in `computeQuarter` la squadra
+    // veniva valutata due volte, raddoppiandole il profitto cumulato.
+    playerQuarterUnique: uniqueIndex("decisions_player_quarter_unique").on(
+      table.playerId,
+      table.quarter
+    ),
   })
 );
 
@@ -149,6 +170,12 @@ export const quarterResults = sqliteTable(
       table.quarter
     ),
     playerQuarterIdx: index("results_player_quarter_idx").on(
+      table.playerId,
+      table.quarter
+    ),
+    // Rete di sicurezza contro un doppio `computeQuarter`: anche se due
+    // `advanceQuarter` arrivassero insieme, i risultati non si duplicano.
+    playerQuarterUnique: uniqueIndex("results_player_quarter_unique").on(
       table.playerId,
       table.quarter
     ),

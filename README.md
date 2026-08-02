@@ -154,6 +154,13 @@ La route API crea anche le tabelle con `CREATE TABLE IF NOT EXISTS` in
 migrazioni non sono ancora state applicate, ma lo schema sorgente resta
 `db/schema.ts`.
 
+`ensureGameSchema()` applica anche gli indici unique su `quarter_decisions`,
+`quarter_results` e `research_purchases`, ognuno preceduto da un dedup: un
+database gia' in produzione puo' contenere duplicati generati dalle race
+condition che quegli indici servono a impedire, e senza dedup la creazione
+fallirebbe. Il controllo su `sqlite_master` fa si' che il dedup (una scansione
+completa) giri una volta sola e non a ogni cold start.
+
 ## API Del Gioco
 
 Tutte le operazioni passano da `/api/game`.
@@ -163,11 +170,13 @@ Tutte le operazioni passano da `/api/game`.
 Parametri query:
 
 - `roomCode`: codice stanza obbligatorio.
-- `playerToken`: token squadra, opzionale.
-- `hostToken`: token docente, opzionale.
 
-Restituisce lo stato completo della stanza, adattato al ruolo. Il docente vede
-tutte le ricerche di mercato; una squadra vede solo i dati che ha acquistato.
+Restituisce lo stato pubblico della stanza (nessun dato legato a una squadra).
+I token **non** si passano in querystring: `playerToken` e `hostToken` nell'URL
+vengono rifiutati con 400, perche' finirebbero nei log e nel referer. Per lo
+stato personalizzato si usa `POST` con l'azione `getState`, che li trasporta nel
+corpo. Lo storico completo (`allResults`) e' incluso solo se si passa
+`includeHistory`.
 
 ### `POST /api/game`
 
@@ -175,19 +184,32 @@ Il corpo JSON deve includere `action`.
 
 Azioni supportate:
 
+- `getState`: stato della stanza, adattato al ruolo. Il docente vede tutte le
+  ricerche di mercato; una squadra vede solo i dati che ha acquistato.
+  - Campi: `roomCode`, `playerToken`, `hostToken`, `includeHistory`
 - `createRoom`: crea una stanza.
-  - Campi: `instructorName`
+  - Campi: `instructorName`, `mode`
 - `joinRoom`: aggiunge una squadra alla lobby.
-  - Campi: `roomCode`, `nickname`
+  - Campi: `roomCode`, `nickname`, `color`, `emoji`
 - `purchaseResearch`: compra una ricerca per il trimestre corrente.
   - Campi: `roomCode`, `playerToken`, `researchType`
 - `submitDecision`: invia la scelta della squadra.
-  - Campi: `roomCode`, `playerToken`, `decision`, `autoSubmit`
+  - Campi: `roomCode`, `playerToken`, `decision`, `autoSubmit`, `rationale`,
+    `predictedProfit`
 - `advanceQuarter`: azione docente per avviare o avanzare la partita.
   - Campi: `roomCode`, `hostToken`
+- `getDebrief`: report finale, solo docente.
+  - Campi: `roomCode`, `hostToken`
 
-I messaggi di errore restituiti dall'API sono in italiano per essere mostrati
-direttamente nell'interfaccia.
+`allResults` vale `null` quando lo storico non e' stato richiesto: significa
+"nessun aggiornamento", non "nessun risultato". Il client conserva l'ultima
+versione ricevuta e lo richiede solo quando cambia il trimestre, per non
+rileggere l'intera tabella dei risultati a ogni poll.
+
+I messaggi di errore attesi sono in italiano e vengono mostrati direttamente
+nell'interfaccia. Gli errori inattesi restituiscono invece un messaggio generico
+piu' un `requestId`: il dettaglio finisce solo nei log del Worker, non al
+client.
 
 ## Motore Di Simulazione
 
@@ -272,15 +294,48 @@ In ambienti Cloudflare reali, assicurarsi che la binding `DB` punti al database
 D1 corretto e applicare le migrazioni in `drizzle/` prima di aprire il gioco al
 pubblico.
 
-## Checklist Sicurezza Prima Del Lancio
+## Sicurezza
 
+### Difese gia' nel codice
+
+- **Il codice stanza non rivela il seed del mercato.** `makeRoomCode()` genera 6
+  caratteri da CSPRNG, senza alcun legame con `rooms.seed`. Il legame precedente
+  rendeva ricostruibile l'intero mercato dei 12 trimestri a partire dal codice,
+  e quindi gratuite le ricerche a pagamento.
+- **Vincoli di unicita' su decisioni, risultati e ricerche.** Le scritture erano
+  check-then-insert senza transazioni: due richieste parallele duplicavano il
+  profitto di una squadra. `advanceQuarter` usa un lock ottimistico
+  (UPDATE condizionale) prima di chiudere il trimestre.
+- **Il timer e' applicato dal server**, con 15 secondi di tolleranza per latenza
+  e clock skew. `autoSubmitted` viene derivato dal server, non creduto sulla
+  parola del client.
+- **Rate limiting per IP** su tutte le azioni, in memoria dell'isolate.
+  Attenzione a toccare le soglie: una classe intera esce da un solo IP e fa gia'
+  ~130 richieste/minuto legittime.
+- **Economia interamente lato server**: cassa, spesa in ricerche e profitti sono
+  sempre riletti da D1, mai accettati dal client.
+- **Security header e CSP** in `worker/index.ts` per le pagine e in
+  `public/_headers` per gli asset statici, che non passano dal Worker.
+- Nomi squadra ripuliti da caratteri di controllo, zero-width e override
+  bidirezionali; export CSV protetto dalla formula injection.
+
+La CSP usa `'unsafe-inline'` in `script-src` perche' React in RSC e GTM emettono
+script inline senza nonce: **non ferma un XSS**, serve a chiudere i canali di
+esfiltrazione. E' rilasciata in `Content-Security-Policy-Report-Only`: prima di
+passare in enforcing va verificata la console su home, gioco, cookie policy e
+`guida.html`.
+
+### Da fare fuori dal repository
+
+- Configura una regola Cloudflare WAF/rate limiting su `/api/game*`. Soglia
+  consigliata **600 richieste/minuto per IP**, alta apposta per non bloccare una
+  classe dietro NAT scolastico.
 - Revoca e rigenera qualunque API token, private key o credenziale Cloudflare
   usata durante lo sviluppo.
 - Conserva i segreti con Cloudflare Secrets (`wrangler secret put`), non in file
   versionati o variabili pubbliche.
 - Abilita GitHub secret scanning e push protection sul repository pubblico.
 - Esegui una scansione della history con `gitleaks` o `trufflehog`.
-- Configura una regola Cloudflare WAF/rate limiting per `/api/game*`.
 - Controlla le metriche Worker e D1 dopo la pubblicazione, soprattutto nei primi
   giorni di condivisione pubblica.
 
